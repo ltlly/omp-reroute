@@ -1,0 +1,10 @@
+# Local personal overrides (keep out of git)
+config.json
+
+# Runtime / tooling artifacts
+node_modules/
+__pycache__/
+*.pyc
+*.log
+.DS_Store
+.omp/

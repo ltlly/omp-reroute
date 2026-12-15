@@ -1,0 +1,27 @@
+{
+  "enabled": true,
+  "command": "reroute",
+  "shortcut": "ctrl+alt+r",
+  "mode": "llm",
+  "marker": "",
+  "judge": {
+    "model": "provider/fast-judge-model",
+    "thinking": "off",
+    "promptFile": "./judge-prompt.md",
+    "timeoutMs": 10000,
+    "maxTokens": 200,
+    "temperature": 0,
+    "includeToolContext": true,
+    "includeThinking": false
+  },
+  "retry": {
+    "enabled": true,
+    "fallbackModels": [
+      "provider/fallback-model-1",
+      "provider/fallback-model-2"
+    ],
+    "restoreOriginalModel": true,
+    "maxRetries": 0,
+    "continuePrompt": "请基于以上已完成的操作与工具结果，直接继续完成用户的原始请求。"
+  }
+}

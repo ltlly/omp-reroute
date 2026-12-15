@@ -1,0 +1,84 @@
+{
+  "name": "omp-reroute",
+  "version": "0.1.0",
+  "description": "OMP extension that detects AI refusals (LLM judge or marker), withdraws refused replies and thinking without reverting prior tool work, switches to fallback models, and restores the original model.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ltlly/omp-reroute.git"
+  },
+  "omp": {
+    "extensions": ["./index.ts"],
+    "settings": {
+      "autoReroute": {
+        "type": "boolean",
+        "default": true,
+        "description": "默认开启拒绝检测、上下文屏蔽与自动换模型重发（支持 TUI、ACP/Chat UI 与 Bot）"
+      },
+      "mode": {
+        "type": "enum",
+        "values": ["llm", "marker", "hybrid"],
+        "default": "llm",
+        "description": "拒绝检测模式：llm（模型判别）/ marker（字面标记）/ hybrid（两者结合）"
+      },
+      "judgeModel": {
+        "type": "string",
+        "default": "",
+        "description": "用于判别 AI 拒绝的快速模型（provider/modelId，留空则不调用判别模型）"
+      },
+      "judgeThinking": {
+        "type": "enum",
+        "values": ["off", "default", "minimal", "low", "medium", "high", "xhigh", "max"],
+        "default": "off",
+        "description": "判别模型思考等级（推荐 off 以保证速度与低成本）"
+      },
+      "retryEnabled": {
+        "type": "boolean",
+        "default": true,
+        "description": "命中拒绝后自动切换备选模型并重发"
+      },
+      "fallbackModels": {
+        "type": "string",
+        "default": "",
+        "description": "备选模型列表（逗号分隔，按顺序依次尝试，如 provider/model-a, provider/model-b）"
+      },
+      "restoreOriginalModel": {
+        "type": "boolean",
+        "default": true,
+        "description": "备选模型完成后自动切回原模型"
+      },
+      "maxRetries": {
+        "type": "number",
+        "default": 0,
+        "min": 0,
+        "max": 10,
+        "description": "单轮最大换模型次数（0 = 按备选列表换到底）"
+      },
+      "marker": {
+        "type": "string",
+        "default": "",
+        "description": "字面触发标记（仅 marker / hybrid 模式使用）"
+      },
+      "promptFile": {
+        "type": "string",
+        "default": "",
+        "description": "自定义判别提示词文件路径（留空使用内置 judge-prompt.md）"
+      },
+      "continuePrompt": {
+        "type": "string",
+        "default": "请基于以上已完成的操作与工具结果，直接继续完成用户的原始请求。",
+        "description": "半程工具调用后切模续跑提示词"
+      },
+      "command": {
+        "type": "string",
+        "default": "reroute",
+        "description": "斜杠命令名（不含 /，修改后需重启会话生效）"
+      },
+      "shortcut": {
+        "type": "string",
+        "default": "ctrl+alt+r",
+        "description": "快捷键（留空关闭，修改后需重启会话生效）"
+      }
+    }
+  }
+}
