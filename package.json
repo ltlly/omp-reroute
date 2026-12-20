@@ -2,7 +2,7 @@
   "name": "omp-reroute",
   "version": "0.1.0",
   "description": "OMP extension that detects AI refusals (LLM judge or marker), withdraws refused replies and thinking without reverting prior tool work, switches to fallback models, and restores the original model.",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "https://github.com/ltlly/omp-reroute.git"
