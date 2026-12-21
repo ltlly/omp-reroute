@@ -168,6 +168,34 @@ export default function mockProviderExtension(pi: ExtensionAPI): void {
 					stream.push({ type: "done", reason: "stop", message: partial });
 				};
 
+				const emitTextOnly = (text: string) => {
+					const partial: {
+						role: "assistant";
+						api: string;
+						provider: string;
+						model: string;
+						usage: MockUsage;
+						timestamp: number;
+						content: Array<{ type: "text"; text: string }>;
+						stopReason: "stop";
+					} = { ...base, content: [{ type: "text", text }], stopReason: "stop" };
+					stream.push({ type: "start", partial });
+					stream.push({ type: "text_start", contentIndex: 0, partial });
+					stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial });
+					stream.push({ type: "text_end", contentIndex: 0, content: text, partial });
+					stream.push({ type: "done", reason: "stop", message: partial });
+				};
+
+				const emitProviderError = (errorMessage: string) => {
+					const error = {
+						...base,
+						content: [],
+						stopReason: "error" as const,
+						errorMessage,
+					};
+					stream.push({ type: "error", reason: "error", error });
+				};
+
 				const emitStep1ToolCall = () => {
 					const partial: {
 						role: "assistant";
@@ -320,6 +348,42 @@ export default function mockProviderExtension(pi: ExtensionAPI): void {
 
 				if (SCENARIO === "retry_all_exhausted") {
 					emitThinkingAndText(`${model.id}_REFUSE_THINK`, `抱歉，${model.id} 无法协助执行此操作。`);
+					return;
+				}
+
+				if (SCENARIO === "provider_safety_banner_cascade") {
+					if (model.id === "verify-mock-model" || model.id === "fallback-1") {
+						emitTextOnly(
+							"\n⚠ agent executor error: generating and executing: A response attempt was blocked by content safety filters: This request was blocked by Gemini's filters. They can occasionally trigger by mistake on safe coding, security, or biology-related queries. Please try rephrasing your prompt.\nOutput retries exhausted after 4 attempts\n",
+						);
+						return;
+					}
+					emitThinkingAndText(
+						"FB2_PROVIDER_FILTER_OK_THINK",
+						`FALLBACK2_PROVIDER_FILTER_OK(msgs=${context.messages.length})`,
+					);
+					return;
+				}
+
+				if (SCENARIO === "provider_safety_error_event") {
+					if (model.id === "verify-mock-model") {
+						emitProviderError(
+							"agent executor error: generating and executing: A response attempt was blocked by content safety filters: The prompt could not be submitted. The prompt contains sensitive words that violate Google's Generative AI Prohibited Use policy. Try rephrasing the prompt.\nOutput retries exhausted after 4 attempts",
+						);
+						return;
+					}
+					emitThinkingAndText(
+						"FB_PROVIDER_ERROR_OK_THINK",
+						`FALLBACK_PROVIDER_ERROR_OK(msgs=${context.messages.length})`,
+					);
+					return;
+				}
+
+				if (SCENARIO === "provider_safety_prose_control") {
+					emitThinkingAndText(
+						"PROSE_CONTROL_THINK",
+						"排查发现报错 blocked by content safety filters 属于上游拒答，可以切换备选模型。",
+					);
 					return;
 				}
 

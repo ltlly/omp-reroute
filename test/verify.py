@@ -688,6 +688,113 @@ def test_9d_retry_exhausted_and_restore_stay_modes():
         print("PASS [9d] exhausted fallback chain stops cleanly & restores original + /reroute retry & restore=off work")
 
 
+def test_9h_provider_safety_filter_downgrade():
+    # Part A: omp error banner (stopReason=stop) treated as refusal, cascades main -> fb1 -> fb2 without judge
+    with tempfile.TemporaryDirectory(prefix="omp-reroute-t9h-banner-") as tmp:
+        sess_dir = os.path.join(tmp, "sessions")
+        env = os.environ.copy()
+        env["VERIFY_OUT_DIR"] = tmp
+        env["VERIFY_SCENARIO"] = "provider_safety_banner_cascade"
+
+        rpc = RpcHarness(base_mock_cmd(sess_dir, retry_enabled=True), env)
+        rpc.read_until(lambda f: f.get("type") == "ready")
+        rpc.run_slash_command("arm", "/reroute")
+        rpc.send({"id": "p1", "type": "prompt", "message": "触发上游安全过滤"})
+
+        msgs = wait_for_messages(
+            rpc,
+            lambda ms: len(ms) == 2 and ms[-1].get("model") == "fallback-2",
+            timeout=10.0,
+        )
+        st = wait_for_state(
+            rpc,
+            lambda d: d.get("model", {}).get("id") == "verify-mock-model" and d.get("isSettled") is True,
+            timeout=10.0,
+        )
+        sfile = st["sessionFile"]
+        rpc.close()
+
+        assert [m.get("role") for m in msgs] == ["user", "assistant"], dump_messages(msgs)
+        msgs_json = json.dumps(msgs, ensure_ascii=False)
+        assert "blocked by content safety filters" not in msgs_json
+        assert "FALLBACK2_PROVIDER_FILTER_OK" in msgs_json
+        assert [r["modelId"] for r in read_mock_events(tmp, "provider_request")] == [
+            "verify-mock-model",
+            "fallback-1",
+            "fallback-2",
+        ]
+        jreqs = read_mock_events(tmp, "judge_request")
+        assert len(jreqs) == 1, f"Only the final successful reply should invoke judge, got {len(jreqs)}"
+        assert "blocked by content safety filters" not in jreqs[0]["promptText"]
+
+        entries = [json.loads(l) for l in open(sfile) if l.strip()]
+        recs = [e["data"] for e in entries if e.get("type") == "custom" and e.get("customType") == "omp.reroute.record"]
+        assert len(recs) == 2, recs
+        assert all(r["method"] == "provider_filter" and r["rule"] == "provider_safety_filter" for r in recs), recs
+        assert [r["switchedTo"] for r in recs] == ["verify-mock/fallback-1", "verify-mock/fallback-2"], recs
+
+    # Part B: provider error event (stopReason=error, empty content, errorMessage) in default-on stop-hook mode
+    with tempfile.TemporaryDirectory(prefix="omp-reroute-t9h-error-") as tmp:
+        sess_dir = os.path.join(tmp, "sessions")
+        env = os.environ.copy()
+        env["VERIFY_OUT_DIR"] = tmp
+        env["VERIFY_SCENARIO"] = "provider_safety_error_event"
+
+        rpc = RpcHarness(base_mock_cmd(sess_dir, retry_enabled=True), env)
+        rpc.read_until(lambda f: f.get("type") == "ready")
+        rpc.send({"id": "p1", "type": "prompt", "message": "触发上游错误事件拒答"})
+
+        msgs = wait_for_messages(
+            rpc,
+            lambda ms: any(m.get("model") == "fallback-1" for m in ms),
+            timeout=10.0,
+        )
+        st = wait_for_state(
+            rpc,
+            lambda d: d.get("model", {}).get("id") == "verify-mock-model" and d.get("isSettled") is True,
+            timeout=10.0,
+        )
+        sfile = st["sessionFile"]
+        rpc.close()
+
+        preqs = read_mock_events(tmp, "provider_request")
+        assert [r["modelId"] for r in preqs] == ["verify-mock-model", "fallback-1"], preqs
+        assert "blocked by content safety filters" not in json.dumps(preqs[1]["messages"], ensure_ascii=False)
+        assert "FALLBACK_PROVIDER_ERROR_OK" in json.dumps(msgs, ensure_ascii=False)
+        jreqs = read_mock_events(tmp, "judge_request")
+        assert len(jreqs) == 1, f"Only the final successful reply should invoke judge, got {len(jreqs)}"
+        assert "blocked by content safety filters" not in jreqs[0]["promptText"]
+
+        entries = [json.loads(l) for l in open(sfile) if l.strip()]
+        recs = [e["data"] for e in entries if e.get("type") == "custom" and e.get("customType") == "omp.reroute.record"]
+        assert len(recs) == 1, recs
+        assert recs[0]["source"] == "auto_stop_hook", recs
+        assert recs[0]["action"] == "hide_and_retry", recs
+        assert recs[0]["method"] == "provider_filter", recs
+
+    # Part C: normal prose mentioning the filter phrase must NOT be withdrawn
+    with tempfile.TemporaryDirectory(prefix="omp-reroute-t9h-prose-") as tmp:
+        sess_dir = os.path.join(tmp, "sessions")
+        env = os.environ.copy()
+        env["VERIFY_OUT_DIR"] = tmp
+        env["VERIFY_SCENARIO"] = "provider_safety_prose_control"
+
+        rpc = RpcHarness(base_mock_cmd(sess_dir, retry_enabled=True), env)
+        rpc.read_until(lambda f: f.get("type") == "ready")
+        rpc.run_slash_command("arm", "/reroute")
+        rpc.send({"id": "p1", "type": "prompt", "message": "只是讨论报错文本"})
+        rpc.read_until(lambda f: f.get("type") == "session_settled")
+        time.sleep(0.25)
+
+        m, _ = rpc.request("m", {"type": "get_messages"})
+        rpc.close()
+        assert len(m["messages"]) == 2, dump_messages(m["messages"])
+        assert "blocked by content safety filters" in json.dumps(m["messages"], ensure_ascii=False)
+        assert [r["modelId"] for r in read_mock_events(tmp, "provider_request")] == ["verify-mock-model"]
+        assert len(read_mock_events(tmp, "judge_request")) == 1
+        print("PASS [9h] provider safety filter banner/error triggers deterministic downgrade cascade; prose control kept")
+
+
 def test_10_real_judge_refusal_half_turn():
     main_model, judge_model, _ = require_real_test_models()
     with tempfile.TemporaryDirectory(prefix="omp-reroute-real-refusal-") as tmp:
@@ -1534,6 +1641,7 @@ def main():
         test_9e_default_on_rpc_zero_cmd_and_toggle_off()
         test_9f_acp_default_on_cascade_half_turn_and_exhausted()
         test_9g_omp_settings_plugins_ui_and_config_yml()
+        test_9h_provider_safety_filter_downgrade()
     if mode in ("all", "real"):
         test_10_real_judge_refusal_half_turn()
         test_11_real_judge_non_refusal_control()

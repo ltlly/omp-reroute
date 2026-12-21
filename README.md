@@ -13,6 +13,7 @@ An `omp` plugin that detects AI refusals (via an independent judge model or lite
   - 在 TUI 中执行 `/reroute` 或快捷键 `Ctrl+Alt+R` 可升级为 `navigateTree` 物理树撤回（同时清理终端会话视图）。
 - **只撤回拒绝消息，不回滚已完成任务**：半程工具调用后触发拒绝时，仅撤回最后的拒绝回复与思考块，保留工具结果并自动续跑；单步直接拒绝时以干净的用户消息重发。
 - **级联兜底 + 自动还原**：支持配置多个有序备选模型，全部耗尽或发生错误时干净停止并恢复原模型与思考等级，避免死循环。
+- **上游安全过滤直判降级**：自动识别 omp `agent executor error` 错误横幅及 `stopReason=error` 的 `errorMessage`（如 Gemini / OpenAI 内容安全过滤拒答），无需判别模型即按拒绝处理并切换备选模型；普通回复中仅提及相关字样不会误判。
 - **原生 OMP 设置热生效**：原生接入 `/settings` → `Plugins` → `omp-reroute`、`omp plugin config` 与 `config.yml`（`reroute.*`），除 `command`/`shortcut` 外修改即刻生效，无需重启。
 - **零预置私有模型**：安装后不内置任何私有模型 ID，用户按本机可用模型目录自由配置。
 

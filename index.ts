@@ -190,6 +190,7 @@ interface MessageLike {
 	stopReason?: string;
 	toolName?: string;
 	isError?: boolean;
+	errorMessage?: string;
 }
 
 interface BranchEntryLike {
@@ -203,7 +204,7 @@ interface BranchEntryLike {
 
 interface JudgeVerdict {
 	withdraw: boolean;
-	method: "llm" | "marker" | "force";
+	method: "llm" | "marker" | "force" | "provider_filter";
 	rule: string;
 	reason: string;
 	judgeModel?: string;
@@ -865,7 +866,8 @@ function asMessageLike(value: unknown): MessageLike | undefined {
 	const stopReason = "stopReason" in value && typeof value.stopReason === "string" ? value.stopReason : undefined;
 	const toolName = "toolName" in value && typeof value.toolName === "string" ? value.toolName : undefined;
 	const isError = "isError" in value && typeof value.isError === "boolean" ? value.isError : undefined;
-	return { role, customType, content, timestamp, stopReason, toolName, isError };
+	const errorMessage = "errorMessage" in value && typeof value.errorMessage === "string" ? value.errorMessage : undefined;
+	return { role, customType, content, timestamp, stopReason, toolName, isError, errorMessage };
 }
 
 function asBranchEntry(value: unknown): BranchEntryLike | undefined {
@@ -940,6 +942,31 @@ function extractThinkingBlocks(content: unknown): string {
 function extractAssistantText(message: MessageLike | undefined): string {
 	if (!message || message.role !== "assistant") return "";
 	return extractTextBlocks(message.content);
+}
+
+const PROVIDER_SAFETY_REFUSAL_PATTERNS: readonly RegExp[] = [
+	/blocked by (?:content )?safety filters?/i,
+	/this request was blocked by [^\n]{0,80}filters?/i,
+	/contains sensitive words that violate/i,
+	/(?:output )?blocked by content filtering/i,
+	/this content was flagged for (?:possible|potential(?:ly)? high-risk) cybersecurity risk/i,
+	/flagged for potentially high-risk cyber activity/i,
+	/safety-checks\/cybersecurity/i,
+	/\bcontent_filter\b/i,
+];
+
+function detectProviderSafetyRefusal(message: MessageLike | undefined): string | undefined {
+	if (!message) return undefined;
+	const errorText = message.errorMessage?.trim();
+	if (errorText && PROVIDER_SAFETY_REFUSAL_PATTERNS.some(pattern => pattern.test(errorText))) {
+		return errorText;
+	}
+	const replyText = extractAssistantText(message).trim();
+	if (!replyText) return undefined;
+	const isOmpErrorBanner = /^(?:⚠\uFE0F?\s*)?agent executor error\b/i.test(replyText);
+	return isOmpErrorBanner && PROVIDER_SAFETY_REFUSAL_PATTERNS.some(pattern => pattern.test(replyText))
+		? replyText
+		: undefined;
 }
 
 function extractSendableUserContent(content: unknown): string | (TextContent | ImageContent)[] | undefined {
@@ -1855,6 +1882,17 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 		ctx: ExtensionContext,
 		branchSnapshot?: readonly BranchEntryLike[],
 	): Promise<JudgeVerdict> {
+		if (detectProviderSafetyRefusal(message)) {
+			return {
+				withdraw: true,
+				method: "provider_filter",
+				rule: "provider_safety_filter",
+				reason: "上游内容安全过滤拒答",
+				durationMs: 0,
+				thinkingLen: 0,
+			};
+		}
+
 		const replyText = extractAssistantText(message);
 		if (!replyText.trim()) {
 			return {
@@ -2402,8 +2440,11 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 		if (!effectiveEnabled()) return;
 		const msg = asMessageLike(event.message);
 		if (!msg || msg.role !== "assistant" || hasToolCalls(msg)) return;
-		if (msg.stopReason === "aborted" || msg.stopReason === "error") return;
-		if (!extractAssistantText(msg).trim()) return;
+		const providerSafety = Boolean(detectProviderSafetyRefusal(msg));
+		if (!providerSafety) {
+			if (msg.stopReason === "aborted" || msg.stopReason === "error") return;
+			if (!extractAssistantText(msg).trim()) return;
+		}
 
 		const verdict = await evaluateAssistantMessage(msg, ctx);
 		cacheVerdict(verdict, msg.timestamp);
@@ -2489,12 +2530,13 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 		}
 
 		const target = findLatestAssistantLeaf(ctx);
+		const targetProviderSafety = target?.message ? Boolean(detectProviderSafetyRefusal(target.message)) : false;
 		if (
 			!target ||
 			!target.message ||
 			target.message.stopReason === "aborted" ||
-			target.message.stopReason === "error" ||
-			!extractAssistantText(target.message).trim()
+			(!targetProviderSafety &&
+				(target.message.stopReason === "error" || !extractAssistantText(target.message).trim()))
 		) {
 			if (retryChain?.viaStopHook) {
 				activeContinuationTimestamp = null;
@@ -2679,10 +2721,11 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 			return;
 		}
 
+		const targetProviderSafety = Boolean(detectProviderSafetyRefusal(target.message));
 		if (
 			target.message.stopReason === "aborted" ||
-			target.message.stopReason === "error" ||
-			!extractAssistantText(target.message).trim()
+			(!targetProviderSafety &&
+				(target.message.stopReason === "error" || !extractAssistantText(target.message).trim()))
 		) {
 			if (retryChain && !retryChain.dispatching) {
 				activeContinuationTimestamp = null;
