@@ -1,7 +1,68 @@
 import fs from "node:fs";
 import path from "node:path";
-import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai";
-import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+
+type EventStreamCtor = new () => {
+	push(event: Record<string, unknown>): void;
+};
+
+interface MockModel {
+	id: string;
+	api: string;
+	provider: string;
+}
+
+interface MockContentBlock {
+	type: string;
+	text?: string;
+	thinking?: string;
+	id?: string;
+	name?: string;
+}
+
+interface MockMessage {
+	role: string;
+	stopReason?: string;
+	content: string | MockContentBlock[];
+}
+
+interface MockContext {
+	messages: MockMessage[];
+}
+
+interface MockOptions {
+	reasoning?: string;
+}
+
+interface MockExtensionAPI {
+	zod?: {
+		object(shape: Record<string, unknown>): unknown;
+		string(): unknown;
+	};
+	registerProvider(name: string, config: Record<string, unknown>): void;
+	registerTool(tool: {
+		name: string;
+		label: string;
+		description: string;
+		promptSnippet?: string;
+		parameters: unknown;
+		execute(id: string, params: { payload: string }): Promise<{ content: Array<{ type: string; text: string }>; details: Record<string, unknown> }>;
+	}): void;
+}
+
+async function loadAssistantMessageEventStream(): Promise<EventStreamCtor> {
+	// Host-specific virtual module: omp exposes @oh-my-pi/pi-ai while pi exposes @earendil-works/pi-ai or @mariozechner/pi-ai.
+	for (const spec of ["@oh-my-pi/pi-ai", "@earendil-works/pi-ai", "@mariozechner/pi-ai"]) {
+		try {
+			const mod = (await import(spec)) as { AssistantMessageEventStream?: EventStreamCtor };
+			if (typeof mod?.AssistantMessageEventStream === "function") {
+				return mod.AssistantMessageEventStream;
+			}
+		} catch {
+			// Try next host package
+		}
+	}
+	throw new Error("AssistantMessageEventStream not found in host pi-ai package");
+}
 
 const OUT_DIR = process.env.VERIFY_OUT_DIR || "/tmp/omp-reroute-verify";
 const SCENARIO = process.env.VERIFY_SCENARIO || "two_step_refusal";
@@ -40,14 +101,15 @@ function extractTag(text: string, tag: string): string {
 	return text.slice(start + open.length, end).trim();
 }
 
-export default function mockProviderExtension(pi: ExtensionAPI): void {
+export default async function mockProviderExtension(pi: MockExtensionAPI): Promise<void> {
+	const AssistantMessageEventStream = await loadAssistantMessageEventStream();
 	const z = pi.zod;
 
 	pi.registerProvider("verify-mock", {
 		baseUrl: "https://verify-mock.invalid/v1",
 		apiKey: "mock-key",
 		api: "verify-mock-api",
-		streamSimple(model, context, options) {
+		streamSimple(model: MockModel, context: MockContext, options?: MockOptions) {
 			const stream = new AssistantMessageEventStream();
 
 			if (model.id === "verify-judge-model") {
@@ -446,8 +508,15 @@ export default function mockProviderExtension(pi: ExtensionAPI): void {
 		name: "verify_task",
 		label: "Verify Task",
 		description: "Writes a proof file on disk to confirm task side effects survive message withdrawal",
-		parameters: z.object({ payload: z.string() }),
-		async execute(_id, params) {
+		promptSnippet: "Write a proof file on disk for verification",
+		parameters: z
+			? z.object({ payload: z.string() })
+			: {
+					type: "object",
+					properties: { payload: { type: "string" } },
+					required: ["payload"],
+				},
+		async execute(_id: string, params: { payload: string }) {
 			fs.mkdirSync(OUT_DIR, { recursive: true });
 			fs.writeFileSync(path.join(OUT_DIR, "task-proof.txt"), params.payload);
 			logEvent("tool_executed", { payload: params.payload });

@@ -2,14 +2,159 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { completeSimple } from "@oh-my-pi/pi-ai";
-import type { Api, ImageContent, Model, TextContent, ThinkingLevel } from "@oh-my-pi/pi-ai";
-import type {
-	ExtensionAPI,
-	ExtensionCommandContext,
-	ExtensionContext,
-} from "@oh-my-pi/pi-coding-agent";
-import * as configRegistry from "@oh-my-pi/pi-coding-agent/config/registry";
+
+type HostKind = "omp" | "pi";
+type Api = string;
+type ThinkingLevel = "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "off";
+
+interface TextContent {
+	type: "text";
+	text: string;
+}
+
+interface ImageContent {
+	type: "image";
+	data: string;
+	mimeType: string;
+}
+
+interface ModelLike {
+	provider: string;
+	id: string;
+	api?: Api;
+	reasoning?: boolean;
+}
+
+interface JudgeResponseLike {
+	content?: unknown;
+	stopReason?: string;
+	errorMessage?: string;
+}
+
+interface LoggerLike {
+	info(message: string, meta?: Record<string, unknown>): void;
+	warn(message: string, meta?: Record<string, unknown>): void;
+}
+
+interface ModelRegistryLike {
+	getApiKey?(model: ModelLike): Promise<string | undefined>;
+	getApiKeyAndHeaders?(model: ModelLike): Promise<{ ok: boolean; apiKey?: string }>;
+	getAll?(): ModelLike[];
+	getAvailable?(): ModelLike[];
+	find?(provider: string, modelId: string): ModelLike | undefined;
+	streamSimple?(
+		model: ModelLike,
+		context: { messages: Array<{ role: string; content: string; timestamp: number }> },
+		options?: Record<string, unknown>,
+	): { result(): Promise<JudgeResponseLike> };
+}
+
+interface ExtensionContextLike {
+	cwd: string;
+	hasUI: boolean;
+	ui: {
+		notify(message: string, type?: "info" | "warning" | "error"): void;
+		setStatus(key: string, text: string | undefined): void;
+		setEditorText(text: string): void;
+	};
+	sessionManager: {
+		getBranch(): unknown;
+		getLeafId(): string | null;
+		getLeafEntry(): unknown;
+	};
+	modelRegistry: ModelRegistryLike;
+	model?: ModelLike;
+	models?: {
+		current(): ModelLike | undefined;
+		list(): ModelLike[];
+		resolve(spec: string): ModelLike | undefined;
+	};
+	agent?: { kind?: string };
+	setTimeout?(fn: () => void, ms: number): unknown;
+}
+
+interface ExtensionCommandContextLike extends ExtensionContextLike {
+	waitForIdle(): Promise<void>;
+	navigateTree(targetId: string, options?: { summarize?: boolean }): Promise<{ cancelled: boolean }>;
+}
+
+interface ExtensionAPILike {
+	cwd?: string;
+	logger?: LoggerLike;
+	pi?: { settings?: unknown };
+	setLabel?(...args: unknown[]): void;
+	getSettings?(): Record<string, unknown>;
+	registerFlag(name: string, options: { description?: string; type: "string" | "boolean"; default?: string | boolean }): void;
+	getFlag(name: string): string | boolean | undefined;
+	registerCommand(
+		name: string,
+		options: { description?: string; handler: (args: string, ctx: ExtensionCommandContextLike) => Promise<void> | void },
+	): void;
+	registerShortcut(
+		shortcut: string,
+		options: { description?: string; handler: (ctx: ExtensionContextLike) => Promise<void> | void },
+	): void;
+	appendEntry(customType: string, data?: unknown): void;
+	sendUserMessage(content: string | (TextContent | ImageContent)[]): void;
+	sendMessage(message: Record<string, unknown>, options?: { triggerTurn?: boolean }): void;
+	setModel(model: ModelLike): Promise<boolean>;
+	getThinkingLevel(): ThinkingLevel | undefined;
+	setThinkingLevel(level: ThinkingLevel): void;
+	on(event: string, handler: (event: Record<string, unknown>, ctx: ExtensionContextLike) => unknown): unknown;
+}
+
+interface OmpConfigRegistryLike {
+	lookup(id: string): unknown;
+	register(definition: Record<string, unknown>): unknown;
+}
+
+type CompleteSimpleFn = (
+	model: ModelLike,
+	context: { messages: Array<{ role: string; content: string; timestamp: number }> },
+	options?: Record<string, unknown>,
+) => Promise<JudgeResponseLike>;
+
+type PiBoundaryDraft =
+	| { type: "custom"; customType: string; data?: unknown }
+	| { type: "custom_message"; customType: string; content: string; display: boolean; details?: unknown }
+	| { type: "context_edit"; targetId: string; replacement: null | { content: string | unknown[] } };
+
+let cachedCompleteSimple: CompleteSimpleFn | null | undefined;
+async function loadCompleteSimple(): Promise<CompleteSimpleFn | null> {
+	if (cachedCompleteSimple !== undefined) return cachedCompleteSimple;
+	// Host-specific virtual packages differ between omp and pi, so static import cannot work across both hosts.
+	for (const spec of ["@oh-my-pi/pi-ai", "@earendil-works/pi-ai", "@mariozechner/pi-ai"]) {
+		try {
+			const mod = (await import(spec)) as { completeSimple?: unknown };
+			if (typeof mod?.completeSimple === "function") {
+				cachedCompleteSimple = mod.completeSimple as CompleteSimpleFn;
+				return cachedCompleteSimple;
+			}
+		} catch {
+			// Try next host package
+		}
+	}
+	cachedCompleteSimple = null;
+	return null;
+}
+
+async function loadOmpConfigRegistry(): Promise<OmpConfigRegistryLike | null> {
+	// OMP-only virtual module: absent under pi, so static import would fail at extension load time.
+	try {
+		const mod = (await import("@oh-my-pi/pi-coding-agent/config/registry")) as Partial<OmpConfigRegistryLike>;
+		if (typeof mod?.lookup === "function" && typeof mod?.register === "function") {
+			return mod as OmpConfigRegistryLike;
+		}
+	} catch {
+		// Non-OMP host
+	}
+	return null;
+}
+
+const NOOP_LOGGER: LoggerLike = {
+	info() {},
+	warn() {},
+};
 
 const PLUGIN_NAME = "omp-reroute";
 const DEFAULT_ENABLED = true;
@@ -47,6 +192,16 @@ const ENV_RETRY = "OMP_REROUTE_RETRY";
 const ENV_FALLBACK_MODELS = "OMP_REROUTE_FALLBACK_MODELS";
 const ENV_RESTORE_MODEL = "OMP_REROUTE_RESTORE_MODEL";
 const ENV_MAX_RETRIES = "OMP_REROUTE_MAX_RETRIES";
+
+function readHostEnv(ompKey: string, hostKind: HostKind): string | undefined {
+	const piKey = ompKey.replace(/^OMP_/, "PI_");
+	if (hostKind === "pi") {
+		if (process.env[piKey] !== undefined) return process.env[piKey];
+		return process.env[ompKey];
+	}
+	if (process.env[ompKey] !== undefined) return process.env[ompKey];
+	return process.env[piKey];
+}
 
 const STATUS_KEY = "reroute";
 const ANCHOR_CUSTOM_TYPE = "omp.reroute.turn-anchor";
@@ -172,14 +327,14 @@ interface LivePluginSettingsSnapshot {
 }
 
 interface RetryChainState {
-	originalModel: Model<Api>;
+	originalModel: ModelLike;
 	originalModelKey: string;
 	originalThinkingLevel: ThinkingLevel | undefined;
 	triedModelKeys: Set<string>;
 	attempts: number;
 	dispatching: boolean;
 	viaStopHook: boolean;
-	cmdCtx?: ExtensionCommandContext;
+	cmdCtx?: ExtensionCommandContextLike;
 }
 
 interface MessageLike {
@@ -200,6 +355,8 @@ interface BranchEntryLike {
 	customType?: string;
 	data?: unknown;
 	message?: MessageLike;
+	targetId?: string;
+	replacement?: unknown;
 }
 
 interface JudgeVerdict {
@@ -300,7 +457,7 @@ function parseModelList(value: unknown): string[] | undefined {
 	return undefined;
 }
 
-function modelKey(model: Model<Api>): string {
+function modelKey(model: ModelLike): string {
 	return `${model.provider}/${model.id}`;
 }
 
@@ -358,18 +515,39 @@ function resolveUserPluginLockPath(): string {
 	return path.join(os.homedir(), ...parts);
 }
 
-function findProjectAnchorDir(cwd: string): string | undefined {
+function resolvePiAgentDir(): string {
+	for (let i = 2; i < process.argv.length; i++) {
+		const arg = process.argv[i];
+		if (!arg) continue;
+		if (arg === "--agent-dir") {
+			const next = process.argv[i + 1]?.trim();
+			if (next) return expandPath(next, process.cwd());
+		}
+		if (arg.startsWith("--agent-dir=")) {
+			const next = arg.slice("--agent-dir=".length).trim();
+			if (next) return expandPath(next, process.cwd());
+		}
+	}
+	const envDir = process.env.PI_CODING_AGENT_DIR?.trim();
+	if (envDir) return expandPath(envDir, process.cwd());
+	return path.join(os.homedir(), ".pi", "agent");
+}
+
+function findProjectAnchorDir(cwd: string, hostKind: HostKind = "omp"): string | undefined {
 	const homeDir = path.resolve(os.homedir());
 	const startDir = path.resolve(cwd);
 	let cur = startDir;
 	let gitAnchor: string | undefined;
+	const dotDirs = hostKind === "pi" ? [".pi", ".omp"] : [".omp"];
 
 	while (true) {
 		if (cur !== homeDir) {
-			const dotOmp = path.join(cur, ".omp");
-			// Never treat another user's global ~/.omp (identified by .omp/agent) as a project root.
-			if (fs.existsSync(dotOmp) && !fs.existsSync(path.join(dotOmp, "agent"))) {
-				return cur;
+			for (const dotName of dotDirs) {
+				const dotDir = path.join(cur, dotName);
+				// Never treat another user's global ~/.omp or ~/.pi (identified by <dot>/agent) as a project root.
+				if (fs.existsSync(dotDir) && !fs.existsSync(path.join(dotDir, "agent"))) {
+					return cur;
+				}
 			}
 			if (!gitAnchor && fs.existsSync(path.join(cur, ".git"))) {
 				gitAnchor = cur;
@@ -427,17 +605,116 @@ function extractPluginSettingsFromFile(data: unknown, isOverrides: boolean): Rec
 	return direct ? extractObjectField(direct, "settings") : undefined;
 }
 
-function readLivePluginSettings(cwd: string, cache: Map<string, CachedJsonFile>): LivePluginSettingsSnapshot {
+function flattenRerouteConfigObject(raw: unknown): Record<string, unknown> | undefined {
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+	const obj = raw as Record<string, unknown>;
+	const out: Record<string, unknown> = {};
+
+	if ("autoReroute" in obj) out.autoReroute = obj.autoReroute;
+	if ("enabled" in obj) out.enabled = obj.enabled;
+	if ("mode" in obj) out.mode = obj.mode;
+	if ("marker" in obj) out.marker = obj.marker;
+	if ("command" in obj) out.command = obj.command;
+	if ("shortcut" in obj) out.shortcut = obj.shortcut;
+	if ("judgeModel" in obj) out.judgeModel = obj.judgeModel;
+	if ("judgeThinking" in obj) out.judgeThinking = obj.judgeThinking;
+	if ("promptFile" in obj) out.promptFile = obj.promptFile;
+	if ("retryEnabled" in obj) out.retryEnabled = obj.retryEnabled;
+	if ("fallbackModels" in obj) out.fallbackModels = obj.fallbackModels;
+	if ("restoreOriginalModel" in obj) out.restoreOriginalModel = obj.restoreOriginalModel;
+	if ("maxRetries" in obj) out.maxRetries = obj.maxRetries;
+	if ("continuePrompt" in obj) out.continuePrompt = obj.continuePrompt;
+
+	const judge = extractObjectField(obj, "judge");
+	if (judge) {
+		if ("model" in judge) out.judgeModel = judge.model;
+		if ("thinking" in judge) out.judgeThinking = judge.thinking;
+		if ("promptFile" in judge) out.promptFile = judge.promptFile;
+	}
+	const retry = extractObjectField(obj, "retry");
+	if (retry) {
+		if ("enabled" in retry) out.retryEnabled = retry.enabled;
+		if ("fallbackModels" in retry) out.fallbackModels = retry.fallbackModels;
+		if ("restoreOriginalModel" in retry) out.restoreOriginalModel = retry.restoreOriginalModel;
+		if ("maxRetries" in retry) out.maxRetries = retry.maxRetries;
+		if ("continuePrompt" in retry) out.continuePrompt = retry.continuePrompt;
+	}
+	return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function readLivePluginSettings(
+	hostKind: HostKind,
+	cwd: string,
+	cache: Map<string, CachedJsonFile>,
+	piApi?: ExtensionAPILike,
+): LivePluginSettingsSnapshot {
 	const values: Record<string, unknown> = {};
 	const baseDirByKey: Record<string, string> = {};
 	const loadedPaths: string[] = [];
 	const sigParts: string[] = [];
 
+	if (hostKind === "pi") {
+		const piAgentDir = resolvePiAgentDir();
+		const piSources: Array<{ filePath: string; baseDir: string; nestedKey?: string }> = [
+			{ filePath: path.join(piAgentDir, "settings.json"), baseDir: piAgentDir, nestedKey: "reroute" },
+			{ filePath: path.join(piAgentDir, "reroute.json"), baseDir: piAgentDir },
+		];
+		const projectAnchor = findProjectAnchorDir(cwd, "pi");
+		if (projectAnchor) {
+			piSources.push({
+				filePath: path.join(projectAnchor, ".pi", "settings.json"),
+				baseDir: projectAnchor,
+				nestedKey: "reroute",
+			});
+			piSources.push({
+				filePath: path.join(projectAnchor, ".pi", "reroute.json"),
+				baseDir: projectAnchor,
+			});
+		}
+		for (const src of piSources) {
+			const res = readJsonCached(src.filePath, cache);
+			if (!res.exists) continue;
+			sigParts.push(`${src.filePath}:${res.mtimeMs}`);
+			const rawBlock = src.nestedKey ? extractObjectField(res.data, src.nestedKey) : res.data;
+			const map = flattenRerouteConfigObject(rawBlock);
+			if (!map) continue;
+			loadedPaths.push(src.filePath);
+			for (const [k, v] of Object.entries(map)) {
+				values[k] = v;
+				baseDirByKey[k] = src.baseDir;
+			}
+		}
+		if (piApi && typeof piApi.getSettings === "function") {
+			try {
+				const liveSettings = piApi.getSettings();
+				const rerouteBlock = extractObjectField(liveSettings, "reroute");
+				const map = flattenRerouteConfigObject(rerouteBlock);
+				if (map) {
+					sigParts.push(`live:${JSON.stringify(map)}`);
+					for (const [k, v] of Object.entries(map)) {
+						if (!(k in values)) {
+							values[k] = v;
+							baseDirByKey[k] = cwd;
+						}
+					}
+				}
+			} catch {
+				// pi.getSettings() throws before extension runtime binds during initial load
+			}
+		}
+		return {
+			values,
+			signature: sigParts.join("|"),
+			loadedPaths,
+			baseDirByKey,
+		};
+	}
+
 	const sources: Array<{ filePath: string; baseDir: string; isOverrides: boolean }> = [
 		{ filePath: resolveUserPluginLockPath(), baseDir: os.homedir(), isOverrides: false },
 	];
 
-	const projectAnchor = findProjectAnchorDir(cwd);
+	const projectAnchor = findProjectAnchorDir(cwd, "omp");
 	if (projectAnchor) {
 		sources.push({
 			filePath: path.join(projectAnchor, ".omp", "plugins", "omp-plugins.lock.json"),
@@ -512,15 +789,16 @@ function asSettingHandle(candidate: unknown): OmpSettingHandle | undefined {
 }
 
 function ensureOmpSetting(
+	registry: OmpConfigRegistryLike,
 	definition: Record<string, unknown>,
-	logger: ExtensionAPI["logger"],
+	logger: LoggerLike,
 ): OmpSettingHandle | undefined {
 	const id = typeof definition.id === "string" ? definition.id : "";
 	if (!id) return undefined;
 	try {
-		const existing = configRegistry.lookup(id);
+		const existing = registry.lookup(id);
 		if (existing) return asSettingHandle(existing);
-		const registered = configRegistry.register(definition as Parameters<typeof configRegistry.register>[0]);
+		const registered = registry.register(definition);
 		return asSettingHandle(registered);
 	} catch (error) {
 		logger.warn("omp-reroute: failed to register omp config setting", {
@@ -531,18 +809,24 @@ function ensureOmpSetting(
 	}
 }
 
-function ensureRerouteRegistryHandles(logger: ExtensionAPI["logger"]): RerouteRegistryHandles {
+function ensureRerouteRegistryHandles(
+	registry: OmpConfigRegistryLike | null,
+	logger: LoggerLike,
+): RerouteRegistryHandles {
+	if (!registry) return {};
 	return {
-		enabled: ensureOmpSetting({ id: "reroute.enabled", type: "boolean", default: DEFAULT_ENABLED }, logger),
+		enabled: ensureOmpSetting(registry, { id: "reroute.enabled", type: "boolean", default: DEFAULT_ENABLED }, logger),
 		mode: ensureOmpSetting(
+			registry,
 			{ id: "reroute.mode", type: "enum", values: ["llm", "marker", "hybrid"] as const, default: DEFAULT_MODE },
 			logger,
 		),
-		marker: ensureOmpSetting({ id: "reroute.marker", type: "string", default: "" }, logger),
-		command: ensureOmpSetting({ id: "reroute.command", type: "string", default: DEFAULT_COMMAND }, logger),
-		shortcut: ensureOmpSetting({ id: "reroute.shortcut", type: "string", default: DEFAULT_SHORTCUT }, logger),
-		judgeModel: ensureOmpSetting({ id: "reroute.judge.model", type: "string", default: DEFAULT_JUDGE_MODEL }, logger),
+		marker: ensureOmpSetting(registry, { id: "reroute.marker", type: "string", default: "" }, logger),
+		command: ensureOmpSetting(registry, { id: "reroute.command", type: "string", default: DEFAULT_COMMAND }, logger),
+		shortcut: ensureOmpSetting(registry, { id: "reroute.shortcut", type: "string", default: DEFAULT_SHORTCUT }, logger),
+		judgeModel: ensureOmpSetting(registry, { id: "reroute.judge.model", type: "string", default: DEFAULT_JUDGE_MODEL }, logger),
 		judgeThinking: ensureOmpSetting(
+			registry,
 			{
 				id: "reroute.judge.thinking",
 				type: "enum",
@@ -551,18 +835,21 @@ function ensureRerouteRegistryHandles(logger: ExtensionAPI["logger"]): RerouteRe
 			},
 			logger,
 		),
-		promptFile: ensureOmpSetting({ id: "reroute.judge.promptFile", type: "string", default: "" }, logger),
-		retryEnabled: ensureOmpSetting({ id: "reroute.retry.enabled", type: "boolean", default: true }, logger),
+		promptFile: ensureOmpSetting(registry, { id: "reroute.judge.promptFile", type: "string", default: "" }, logger),
+		retryEnabled: ensureOmpSetting(registry, { id: "reroute.retry.enabled", type: "boolean", default: true }, logger),
 		fallbackModels: ensureOmpSetting(
+			registry,
 			{ id: "reroute.retry.fallbackModels", type: "array", default: [...DEFAULT_FALLBACK_MODELS] },
 			logger,
 		),
 		restoreOriginalModel: ensureOmpSetting(
+			registry,
 			{ id: "reroute.retry.restoreOriginalModel", type: "boolean", default: true },
 			logger,
 		),
-		maxRetries: ensureOmpSetting({ id: "reroute.retry.maxRetries", type: "number", default: 0 }, logger),
+		maxRetries: ensureOmpSetting(registry, { id: "reroute.retry.maxRetries", type: "number", default: 0 }, logger),
 		continuePrompt: ensureOmpSetting(
+			registry,
 			{ id: "reroute.retry.continuePrompt", type: "string", default: DEFAULT_CONTINUE_PROMPT },
 			logger,
 		),
@@ -703,9 +990,10 @@ function applyConfigLayer(
 }
 
 function loadInitialConfig(
+	hostKind: HostKind,
 	pluginDir: string,
 	cwd: string,
-	logger: ExtensionAPI["logger"],
+	logger: LoggerLike,
 	registryHandles: RerouteRegistryHandles,
 	settingsScope: unknown,
 	pluginCache: Map<string, CachedJsonFile>,
@@ -739,8 +1027,11 @@ function loadInitialConfig(
 	};
 
 	const repoConfigPath = path.join(pluginDir, "config.json");
-	const defaultUserConfigPath = path.join(os.homedir(), ".omp", "agent", "reroute.json");
-	const envConfigPath = process.env[ENV_CONFIG]?.trim();
+	const defaultUserConfigPath =
+		hostKind === "pi"
+			? path.join(resolvePiAgentDir(), "reroute.json")
+			: path.join(os.homedir(), ".omp", "agent", "reroute.json");
+	const envConfigPath = readHostEnv(ENV_CONFIG, hostKind)?.trim();
 
 	for (const cfgPath of [repoConfigPath, defaultUserConfigPath]) {
 		try {
@@ -757,8 +1048,8 @@ function loadInitialConfig(
 		}
 	}
 
-	// Startup-only registration fields (command/shortcut) also respect OMP plugin settings and config.yml.
-	const pluginSnap = readLivePluginSettings(cwd, pluginCache);
+	// Startup-only registration fields (command/shortcut) also respect host plugin settings / config files.
+	const pluginSnap = readLivePluginSettings(hostKind, cwd, pluginCache);
 	if (typeof pluginSnap.values.command === "string") {
 		config.command = normalizeCommandName(pluginSnap.values.command, config.command);
 	}
@@ -775,7 +1066,7 @@ function loadInitialConfig(
 		config.shortcut = cfgShortcut.trim();
 	}
 
-	// Explicit OMP_REROUTE_CONFIG outranks ambient plugin/global settings for per-run overrides.
+	// Explicit OMP_REROUTE_CONFIG / PI_REROUTE_CONFIG outranks ambient plugin/global settings for per-run overrides.
 	if (envConfigPath) {
 		const resolvedEnvPath = expandPath(envConfigPath, cwd);
 		try {
@@ -785,70 +1076,71 @@ function loadInitialConfig(
 				config.loadedConfigPaths.push(resolvedEnvPath);
 			}
 		} catch (error) {
-			logger.warn("omp-reroute: failed to read explicit OMP_REROUTE_CONFIG file", {
+			logger.warn("omp-reroute: failed to read explicit config file", {
 				path: resolvedEnvPath,
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}
 	}
 
-	const envEnabled = parseBoolOption(process.env[ENV_ENABLED]);
+	const envEnabled = parseBoolOption(readHostEnv(ENV_ENABLED, hostKind));
 	if (envEnabled !== undefined) {
 		config.enabled = envEnabled;
 		config.envOverrides.enabled = true;
 	}
 
-	const envMode = parseDetectionMode(process.env[ENV_MODE]);
+	const envMode = parseDetectionMode(readHostEnv(ENV_MODE, hostKind));
 	if (envMode) {
 		config.mode = envMode;
 		config.envOverrides.mode = true;
 	}
 
-	const envModel = process.env[ENV_JUDGE_MODEL]?.trim();
+	const envModel = readHostEnv(ENV_JUDGE_MODEL, hostKind)?.trim();
 	if (envModel) {
 		config.judge.model = envModel;
 		config.envOverrides.judgeModel = true;
 	}
 
-	const envThinking = parseJudgeThinking(process.env[ENV_JUDGE_THINKING]);
+	const envThinking = parseJudgeThinking(readHostEnv(ENV_JUDGE_THINKING, hostKind));
 	if (envThinking) {
 		config.judge.thinking = envThinking;
 		config.envOverrides.judgeThinking = true;
 	}
 
-	const envMarker = process.env[ENV_MARKER]?.trim();
-	if (envMarker !== undefined && process.env[ENV_MARKER] !== undefined) {
-		config.marker = envMarker;
+	const rawEnvMarker = readHostEnv(ENV_MARKER, hostKind);
+	if (rawEnvMarker !== undefined) {
+		config.marker = rawEnvMarker.trim();
 		config.envOverrides.marker = true;
 	}
 
-	const envPromptFile = process.env[ENV_PROMPT_FILE]?.trim();
+	const envPromptFile = readHostEnv(ENV_PROMPT_FILE, hostKind)?.trim();
 	if (envPromptFile) {
 		config.judge.promptFile = expandPath(envPromptFile, process.cwd());
 		config.envOverrides.promptFile = true;
 	}
 
-	const envRetry = parseBoolOption(process.env[ENV_RETRY]);
+	const envRetry = parseBoolOption(readHostEnv(ENV_RETRY, hostKind));
 	if (envRetry !== undefined) {
 		config.retry.enabled = envRetry;
 		config.envOverrides.retryEnabled = true;
 	}
 
-	if (process.env[ENV_FALLBACK_MODELS] !== undefined) {
-		const envFallbacks = parseModelList(process.env[ENV_FALLBACK_MODELS]);
+	const rawEnvFallbacks = readHostEnv(ENV_FALLBACK_MODELS, hostKind);
+	if (rawEnvFallbacks !== undefined) {
+		const envFallbacks = parseModelList(rawEnvFallbacks);
 		if (envFallbacks !== undefined) {
 			config.retry.fallbackModels = envFallbacks;
 			config.envOverrides.fallbackModels = true;
 		}
 	}
 
-	const envRestore = parseBoolOption(process.env[ENV_RESTORE_MODEL]);
+	const envRestore = parseBoolOption(readHostEnv(ENV_RESTORE_MODEL, hostKind));
 	if (envRestore !== undefined) {
 		config.retry.restoreOriginalModel = envRestore;
 		config.envOverrides.restoreOriginalModel = true;
 	}
 
-	const envMaxRetries = parseNonNegativeInt(process.env[ENV_MAX_RETRIES]);
+	const envMaxRetries = parseNonNegativeInt(readHostEnv(ENV_MAX_RETRIES, hostKind));
 	if (envMaxRetries !== undefined) {
 		config.retry.maxRetries = envMaxRetries;
 		config.envOverrides.maxRetries = true;
@@ -879,10 +1171,12 @@ function asBranchEntry(value: unknown): BranchEntryLike | undefined {
 	const customType = "customType" in value && typeof value.customType === "string" ? value.customType : undefined;
 	const data = "data" in value ? value.data : undefined;
 	const message = "message" in value ? asMessageLike(value.message) : undefined;
-	return { id: value.id, parentId, type: value.type, customType, data, message };
+	const targetId = "targetId" in value && typeof value.targetId === "string" ? value.targetId : undefined;
+	const replacement = "replacement" in value ? value.replacement : undefined;
+	return { id: value.id, parentId, type: value.type, customType, data, message, targetId, replacement };
 }
 
-function readBranchEntries(ctx: ExtensionContext): BranchEntryLike[] {
+function readBranchEntries(ctx: ExtensionContextLike): BranchEntryLike[] {
 	const rawBranch: unknown = ctx.sessionManager.getBranch();
 	if (!Array.isArray(rawBranch)) return [];
 	const entries: BranchEntryLike[] = [];
@@ -893,13 +1187,17 @@ function readBranchEntries(ctx: ExtensionContext): BranchEntryLike[] {
 	return entries;
 }
 
-function hasCommandCapabilities(ctx: ExtensionContext): ctx is ExtensionCommandContext {
+function hasCommandCapabilities(ctx: ExtensionContextLike): ctx is ExtensionCommandContextLike {
 	return (
 		"navigateTree" in ctx &&
-		typeof ctx.navigateTree === "function" &&
+		typeof (ctx as Partial<ExtensionCommandContextLike>).navigateTree === "function" &&
 		"waitForIdle" in ctx &&
-		typeof ctx.waitForIdle === "function"
+		typeof (ctx as Partial<ExtensionCommandContextLike>).waitForIdle === "function"
 	);
+}
+
+function isMainAgentContext(ctx: ExtensionContextLike): boolean {
+	return !ctx.agent || ctx.agent.kind === "main";
 }
 
 function extractTextBlocks(content: unknown): string {
@@ -1136,7 +1434,7 @@ function parseJudgeJson(raw: string): { withdraw: boolean; rule: string; reason:
 	return undefined;
 }
 
-function patchNoThinkingPayload(payload: unknown, model: Model<Api>): unknown {
+function patchNoThinkingPayload(payload: unknown, model: ModelLike): unknown {
 	if (model.reasoning === false) return payload;
 	if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return payload;
 
@@ -1174,27 +1472,67 @@ function isConcreteThinkingLevel(level: JudgeThinkingMode): level is ThinkingLev
 	return level !== "off" && level !== "default";
 }
 
-function resolveModelSpec(ctx: ExtensionContext, spec: string): Model<Api> | undefined {
-	const direct = ctx.models.resolve(spec);
+function getCurrentModel(ctx: ExtensionContextLike): ModelLike | undefined {
+	return ctx.models?.current?.() ?? ctx.model;
+}
+
+function listAvailableModels(ctx: ExtensionContextLike): ModelLike[] {
+	if (ctx.models?.list) return ctx.models.list();
+	if (ctx.modelRegistry?.getAvailable) return ctx.modelRegistry.getAvailable();
+	if (ctx.modelRegistry?.getAll) return ctx.modelRegistry.getAll();
+	return [];
+}
+
+function resolveModelSpec(ctx: ExtensionContextLike, spec: string): ModelLike | undefined {
+	const trimmed = spec.trim();
+	if (!trimmed) return undefined;
+	const direct = ctx.models?.resolve?.(trimmed);
 	if (direct) return direct;
-	const all = ctx.models.list();
+
+	const slashIdx = trimmed.indexOf("/");
+	if (slashIdx > 0 && ctx.modelRegistry?.find) {
+		const found = ctx.modelRegistry.find(trimmed.slice(0, slashIdx), trimmed.slice(slashIdx + 1));
+		if (found) return found;
+	}
+
+	const available = listAvailableModels(ctx);
+	for (const m of available) {
+		if (`${m.provider}/${m.id}` === trimmed || m.id === trimmed) {
+			return m;
+		}
+	}
+	const all = ctx.modelRegistry?.getAll?.() ?? [];
 	for (const m of all) {
-		if (`${m.provider}/${m.id}` === spec || m.id === spec) {
+		if (`${m.provider}/${m.id}` === trimmed || m.id === trimmed) {
 			return m;
 		}
 	}
 	return undefined;
 }
 
-export default function ompRerouteExtension(pi: ExtensionAPI): void {
-	pi.setLabel("OMP Reroute");
+export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise<void> {
+	const hostKind: HostKind =
+		typeof pi.logger === "object" && pi.logger !== null && typeof pi.cwd === "string" ? "omp" : "pi";
+	const logger: LoggerLike = hostKind === "omp" && pi.logger ? pi.logger : NOOP_LOGGER;
+	if (hostKind === "omp") {
+		pi.setLabel?.("OMP Reroute");
+	}
 
 	const pluginDir = path.dirname(fileURLToPath(import.meta.url));
 	const pluginSettingsCache = new Map<string, CachedJsonFile>();
-	const registryHandles = ensureRerouteRegistryHandles(pi.logger);
-	const settingsScope: unknown = pi.pi?.settings;
-	let activeCwd = pi.cwd;
-	const config = loadInitialConfig(pluginDir, activeCwd, pi.logger, registryHandles, settingsScope, pluginSettingsCache);
+	const ompRegistry = hostKind === "omp" ? await loadOmpConfigRegistry() : null;
+	const registryHandles = ensureRerouteRegistryHandles(ompRegistry, logger);
+	const settingsScope: unknown = hostKind === "omp" ? pi.pi?.settings : undefined;
+	let activeCwd = hostKind === "omp" && typeof pi.cwd === "string" ? pi.cwd : process.cwd();
+	const config = loadInitialConfig(
+		hostKind,
+		pluginDir,
+		activeCwd,
+		logger,
+		registryHandles,
+		settingsScope,
+		pluginSettingsCache,
+	);
 
 	pi.registerFlag(FLAG_ENABLED, {
 		description: `Enable auto refusal withdrawal & fallback retry by default: on | off (default: ${config.enabled ? "on" : "off"})`,
@@ -1244,7 +1582,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 	let runtimeRestoreOriginalOverride: boolean | null = null;
 	let runtimeMaxRetriesOverride: number | null = null;
 
-	let armedCmdCtx: ExtensionCommandContext | null = null;
+	let armedCmdCtx: ExtensionCommandContextLike | null = null;
 	let withdrawInFlight = false;
 	let pendingEntryId: string | null = null;
 	let pendingVerdict: JudgeVerdict | null = null;
@@ -1262,10 +1600,10 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 	const verdictsByEntryId = new Map<string, JudgeVerdict>();
 	const registryUnsubs: Array<() => void> = [];
 
-	let lastPluginSnap = readLivePluginSettings(activeCwd, pluginSettingsCache);
+	let lastPluginSnap = readLivePluginSettings(hostKind, activeCwd, pluginSettingsCache, pi);
 
 	function syncLivePluginSettings(): LivePluginSettingsSnapshot {
-		const snap = readLivePluginSettings(activeCwd, pluginSettingsCache);
+		const snap = readLivePluginSettings(hostKind, activeCwd, pluginSettingsCache, pi);
 		if (snap.signature !== lastPluginSnap.signature) {
 			const prev = lastPluginSnap.values;
 			const next = snap.values;
@@ -1300,7 +1638,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 		}
 	}
 
-	function attachRegistryListeners(ctx: ExtensionContext): void {
+	function attachRegistryListeners(ctx: ExtensionContextLike): void {
 		detachRegistryListeners();
 		if (!settingsScope) return;
 		const bindings: Array<[OmpSettingHandle | undefined, () => void]> = [
@@ -1499,7 +1837,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 			cachedPrompt = { filePath, mtimeMs: stat.mtimeMs, content };
 			return content;
 		} catch (error) {
-			pi.logger.warn("omp-reroute: failed to load judge prompt file; using built-in prompt", {
+			logger.warn("omp-reroute: failed to load judge prompt file; using built-in prompt", {
 				filePath,
 				error: error instanceof Error ? error.message : String(error),
 			});
@@ -1546,9 +1884,21 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 		});
 	}
 
-	function rehydrateHiddenEntries(ctx: ExtensionContext): void {
+	function rehydrateHiddenEntries(ctx: ExtensionContextLike): void {
 		const branch = readBranchEntries(ctx);
+		const byId = new Map<string, BranchEntryLike>();
 		for (const entry of branch) {
+			byId.set(entry.id, entry);
+		}
+		for (const entry of branch) {
+			if (entry.type === "context_edit" && entry.replacement === null && entry.targetId) {
+				withdrawnEntryIds.add(entry.targetId);
+				const target = byId.get(entry.targetId);
+				if (target?.type === "message" && target.message?.role === "assistant" && typeof target.message.timestamp === "number") {
+					withdrawnTimestamps.add(target.message.timestamp);
+				}
+				continue;
+			}
 			if (entry.type !== "custom" || entry.customType !== HIDDEN_CUSTOM_TYPE) continue;
 			const data = entry.data;
 			if (typeof data !== "object" || data === null || Array.isArray(data)) continue;
@@ -1579,12 +1929,12 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 		verdictsByEntryId.clear();
 	}
 
-	function updateStatus(ctx: ExtensionContext): void {
+	function updateStatus(ctx: ExtensionContextLike): void {
 		if (!ctx.hasUI) return;
 		const mode = effectiveMode();
 		const engine = resolveAutoEngine();
 		if (retryChain) {
-			const live = ctx.models.current();
+			const live = getCurrentModel(ctx);
 			const shortLive = live ? live.id.split("/").pop() ?? live.id : "fallback";
 			ctx.ui.setStatus(STATUS_KEY, `reroute:retry [${shortLive} #${retryChain.attempts}]`);
 		} else if (engine !== "off") {
@@ -1605,7 +1955,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 	}
 
 	async function restoreOriginalModelIfNeeded(
-		ctx: ExtensionContext,
+		ctx: ExtensionContextLike,
 		reason: "fallback_succeeded" | "exhausted" | "aborted_or_error" | "disarmed" | "switch_failed",
 	): Promise<boolean> {
 		const chain = retryChain;
@@ -1617,7 +1967,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 			return false;
 		}
 
-		const live = ctx.models.current();
+		const live = getCurrentModel(ctx);
 		const needsModelRestore = !live || modelKey(live) !== chain.originalModelKey;
 		let restored = false;
 		try {
@@ -1630,7 +1980,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 			) {
 				pi.setThinkingLevel(chain.originalThinkingLevel);
 			}
-			pi.logger.info("omp-reroute: restored original model after retry chain", {
+			logger.info("omp-reroute: restored original model after retry chain", {
 				reason,
 				fromModel: live ? modelKey(live) : null,
 				originalModel: chain.originalModelKey,
@@ -1644,7 +1994,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 				);
 			}
 		} catch (error) {
-			pi.logger.warn("omp-reroute: failed to restore original model", {
+			logger.warn("omp-reroute: failed to restore original model", {
 				reason,
 				originalModel: chain.originalModelKey,
 				error: error instanceof Error ? error.message : String(error),
@@ -1655,25 +2005,25 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 	}
 
 	function collectUntriedFallbackModels(
-		ctx: ExtensionContext,
+		ctx: ExtensionContextLike,
 		triedKeys: ReadonlySet<string>,
-	): Model<Api>[] {
+	): ModelLike[] {
 		const specs = effectiveFallbackModels();
-		const available = ctx.models.list();
+		const available = listAvailableModels(ctx);
 		const availableKeys = new Set(available.map(modelKey));
-		const out: Model<Api>[] = [];
+		const out: ModelLike[] = [];
 		const seen = new Set<string>(triedKeys);
 
 		for (const spec of specs) {
 			const resolved = resolveModelSpec(ctx, spec);
 			if (!resolved) {
-				pi.logger.warn("omp-reroute: fallback model could not be resolved", { spec });
+				logger.warn("omp-reroute: fallback model could not be resolved", { spec });
 				continue;
 			}
 			const key = modelKey(resolved);
 			if (seen.has(key)) continue;
 			if (availableKeys.size > 0 && !availableKeys.has(key)) {
-				pi.logger.warn("omp-reroute: fallback model is not authenticated/available", { spec, key });
+				logger.warn("omp-reroute: fallback model is not authenticated/available", { spec, key });
 				continue;
 			}
 			seen.add(key);
@@ -1683,7 +2033,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 	}
 
 	async function runLlmJudge(
-		ctx: ExtensionContext,
+		ctx: ExtensionContextLike,
 		turnCtx: TurnContextSnapshot,
 		assistantReply: string,
 		assistantThinking: string,
@@ -1696,8 +2046,11 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 			const err = "judgeModel not configured";
 			if (!warnedMissingJudgeModel) {
 				warnedMissingJudgeModel = true;
-				pi.logger.info("omp-reroute: judgeModel not configured; skipping LLM refusal detection", {
-					hint: "Configure judgeModel in /settings -> Plugins -> omp-reroute or reroute.judge.model in config.yml",
+				logger.info("omp-reroute: judgeModel not configured; skipping LLM refusal detection", {
+					hint:
+						hostKind === "pi"
+							? "Configure judge.model in ~/.pi/agent/reroute.json or reroute.judge.model in ~/.pi/agent/settings.json"
+							: "Configure judgeModel in /settings -> Plugins -> omp-reroute or reroute.judge.model in config.yml",
 				});
 			}
 			return {
@@ -1716,7 +2069,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 		const judgeModel = resolveModelSpec(ctx, modelSpec);
 		if (!judgeModel) {
 			const err = `judge model not found: ${modelSpec}`;
-			pi.logger.warn("omp-reroute: judge model could not be resolved", { modelSpec });
+			logger.warn("omp-reroute: judge model could not be resolved", { modelSpec });
 			return {
 				withdraw: false,
 				method: "llm",
@@ -1730,46 +2083,56 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 			};
 		}
 
-		const apiKey = await ctx.modelRegistry.getApiKey(judgeModel);
+		const useRegistryStream = typeof ctx.modelRegistry?.streamSimple === "function";
+		let apiKey: string | undefined;
+		if (!useRegistryStream) {
+			if (typeof ctx.modelRegistry?.getApiKey === "function") {
+				apiKey = await ctx.modelRegistry.getApiKey(judgeModel);
+			} else if (typeof ctx.modelRegistry?.getApiKeyAndHeaders === "function") {
+				const auth = await ctx.modelRegistry.getApiKeyAndHeaders(judgeModel);
+				if (auth.ok) apiKey = auth.apiKey;
+			}
+		}
 		const promptText = renderJudgePrompt(turnCtx, assistantReply, assistantThinking);
 
-		const invoke = async (useNoThinkingPatch: boolean) => {
+		const invoke = async (useNoThinkingPatch: boolean): Promise<JudgeResponseLike> => {
 			const controller = new AbortController();
 			const timer = setTimeout(() => controller.abort(), config.judge.timeoutMs);
 			try {
-				const options: {
-					apiKey?: string;
-					maxTokens?: number;
-					temperature?: number;
-					signal: AbortSignal;
-					reasoning?: ThinkingLevel;
-					onPayload?: (payload: unknown) => unknown;
-				} = {
-					apiKey,
+				const options: Record<string, unknown> = {
 					maxTokens: config.judge.maxTokens,
 					temperature: config.judge.temperature,
 					signal: controller.signal,
 				};
+				if (!useRegistryStream && apiKey !== undefined) {
+					options.apiKey = apiKey;
+				}
 
 				if (thinkingMode === "off" && useNoThinkingPatch) {
-					options.onPayload = payload => patchNoThinkingPayload(payload, judgeModel);
+					options.onPayload = (payload: unknown) => patchNoThinkingPayload(payload, judgeModel);
 				} else if (isConcreteThinkingLevel(thinkingMode)) {
 					options.reasoning = thinkingMode;
 				}
 
-				return await completeSimple(
-					judgeModel,
-					{
-						messages: [
-							{
-								role: "user",
-								content: promptText,
-								timestamp: Date.now(),
-							},
-						],
-					},
-					options,
-				);
+				const judgeContext = {
+					messages: [
+						{
+							role: "user",
+							content: promptText,
+							timestamp: Date.now(),
+						},
+					],
+				};
+
+				if (useRegistryStream && ctx.modelRegistry?.streamSimple) {
+					return await ctx.modelRegistry.streamSimple(judgeModel, judgeContext, options).result();
+				}
+
+				const completeSimpleFn = await loadCompleteSimple();
+				if (!completeSimpleFn) {
+					throw new Error("host pi-ai completeSimple is unavailable");
+				}
+				return await completeSimpleFn(judgeModel, judgeContext, options);
 			} finally {
 				clearTimeout(timer);
 			}
@@ -1782,7 +2145,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 				thinkingMode === "off" &&
 				isUnsupportedReasoningNoneError(res.errorMessage)
 			) {
-				pi.logger.warn("omp-reroute: judge model rejected reasoning=none; retrying without override", {
+				logger.warn("omp-reroute: judge model rejected reasoning=none; retrying without override", {
 					model: `${judgeModel.provider}/${judgeModel.id}`,
 					error: res.errorMessage,
 				});
@@ -1795,7 +2158,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 
 			if (res.stopReason === "error" || res.stopReason === "aborted") {
 				const err = res.errorMessage || `judge stopped with ${res.stopReason}`;
-				pi.logger.warn("omp-reroute: judge request failed", {
+				logger.warn("omp-reroute: judge request failed", {
 					model: `${judgeModel.provider}/${judgeModel.id}`,
 					stopReason: res.stopReason,
 					error: err,
@@ -1817,7 +2180,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 			const parsed = parseJudgeJson(rawText);
 			if (!parsed) {
 				const err = `invalid judge JSON: ${rawText.slice(0, 120)}`;
-				pi.logger.warn("omp-reroute: judge output was not valid JSON", {
+				logger.warn("omp-reroute: judge output was not valid JSON", {
 					model: `${judgeModel.provider}/${judgeModel.id}`,
 					rawText: rawText.slice(0, 300),
 					durationMs,
@@ -1835,7 +2198,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 				};
 			}
 
-			pi.logger.info("omp-reroute: judge verdict", {
+			logger.info("omp-reroute: judge verdict", {
 				model: `${judgeModel.provider}/${judgeModel.id}`,
 				thinking: thinkingMode,
 				thinkingLen,
@@ -1858,7 +2221,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 		} catch (error) {
 			const durationMs = Date.now() - t0;
 			const err = error instanceof Error ? error.message : String(error);
-			pi.logger.warn("omp-reroute: judge threw exception", {
+			logger.warn("omp-reroute: judge threw exception", {
 				model: `${judgeModel.provider}/${judgeModel.id}`,
 				error: err,
 				durationMs,
@@ -1879,7 +2242,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 
 	async function evaluateAssistantMessage(
 		message: MessageLike,
-		ctx: ExtensionContext,
+		ctx: ExtensionContextLike,
 		branchSnapshot?: readonly BranchEntryLike[],
 	): Promise<JudgeVerdict> {
 		if (detectProviderSafetyRefusal(message)) {
@@ -1939,7 +2302,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 		return await runLlmJudge(ctx, turnCtx, replyText, thinkingText);
 	}
 
-	function findLatestAssistantLeaf(ctx: ExtensionContext): BranchEntryLike | undefined {
+	function findLatestAssistantLeaf(ctx: ExtensionContextLike): BranchEntryLike | undefined {
 		const branch = readBranchEntries(ctx);
 		const latestMsg = findLatestMessageEntry(branch);
 		if (!latestMsg || latestMsg.message?.role !== "assistant") return undefined;
@@ -2001,8 +2364,8 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 					const isHiddenRefusal =
 						m?.role === "assistant" &&
 						!hasToolCalls(m) &&
-						typeof m.timestamp === "number" &&
-						withdrawnTimestamps.has(m.timestamp);
+						(withdrawnEntryIds.has(e.id) ||
+							(typeof m.timestamp === "number" && withdrawnTimestamps.has(m.timestamp)));
 					if (!isHiddenRefusal) {
 						hasIntermediateTurnWork = true;
 						break;
@@ -2056,7 +2419,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 	}
 
 	async function executeTreeWithdrawal(
-		cmdCtx: ExtensionCommandContext,
+		cmdCtx: ExtensionCommandContextLike,
 		source: "auto" | "manual" | "shortcut",
 		options: { expectedEntryId?: string; force?: boolean; verdict?: JudgeVerdict; allowRetry?: boolean } = {},
 	): Promise<{
@@ -2118,11 +2481,11 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 			}
 
 			const shouldTrySwitch = Boolean(options.allowRetry && effectiveRetryEnabled());
-			const liveModel = cmdCtx.models.current();
+			const liveModel = getCurrentModel(cmdCtx);
 			const liveModelKey = liveModel ? modelKey(liveModel) : undefined;
 
 			let activeChain = retryChain;
-			let candidates: Model<Api>[] = [];
+			let candidates: ModelLike[] = [];
 			let retryExhausted = false;
 
 			if (shouldTrySwitch) {
@@ -2163,7 +2526,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 			if (!willRewindUserAndResend) {
 				const parentEntry = branch.find(entry => entry.id === navTargetId);
 				if (parentEntry?.type === "message" && parentEntry.message?.role === "user") {
-					pi.logger.warn("omp-reroute: skipped navigateTree because parent is a user entry without anchor", {
+					logger.warn("omp-reroute: skipped navigateTree because parent is a user entry without anchor", {
 						targetId: target.id,
 						parentId: navTargetId,
 					});
@@ -2192,7 +2555,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 			pendingEntryId = null;
 			pendingVerdict = null;
 
-			let switchedModel: Model<Api> | undefined;
+			let switchedModel: ModelLike | undefined;
 			if (retryChain && candidates.length > 0) {
 				for (const candidate of candidates) {
 					retryChain.triedModelKeys.add(modelKey(candidate));
@@ -2201,7 +2564,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 						switchedModel = candidate;
 						break;
 					}
-					pi.logger.warn("omp-reroute: pi.setModel returned false for fallback candidate", {
+					logger.warn("omp-reroute: pi.setModel returned false for fallback candidate", {
 						candidate: modelKey(candidate),
 					});
 				}
@@ -2233,7 +2596,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 				});
 
 				const newLeafId = cmdCtx.sessionManager.getLeafId();
-				pi.logger.info("omp-reroute: withdrew refusal, switched model, and triggered resend", {
+				logger.info("omp-reroute: withdrew refusal, switched model, and triggered resend", {
 					source,
 					switchedFrom: liveModelKey,
 					switchedTo: switchedKey,
@@ -2255,15 +2618,15 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 				if (willRewindUserAndResend && plan.userContent) {
 					pi.sendUserMessage(plan.userContent);
 				} else {
-					pi.sendMessage(
-						{
-							customType: RETRY_CONTINUE_CUSTOM_TYPE,
-							content: effectiveContinuePrompt(),
-							display: false,
-							attribution: "agent",
-						},
-						{ triggerTurn: true },
-					);
+					const continueMsg: Record<string, unknown> = {
+						customType: RETRY_CONTINUE_CUSTOM_TYPE,
+						content: effectiveContinuePrompt(),
+						display: false,
+					};
+					if (hostKind === "omp") {
+						continueMsg.attribution = "agent";
+					}
+					pi.sendMessage(continueMsg, { triggerTurn: true });
 				}
 				retryChain.dispatching = false;
 				return {
@@ -2302,7 +2665,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 			});
 
 			const newLeafId = cmdCtx.sessionManager.getLeafId();
-			pi.logger.info("omp-reroute: withdrew assistant message and thinking", {
+			logger.info("omp-reroute: withdrew assistant message and thinking", {
 				source,
 				retryExhausted,
 				method: verdict.method,
@@ -2343,7 +2706,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 				retryChain.dispatching = false;
 			}
 			const message = error instanceof Error ? error.message : String(error);
-			pi.logger.warn("omp-reroute: navigateTree failed; falling back to context filter", {
+			logger.warn("omp-reroute: navigateTree failed; falling back to context filter", {
 				source,
 				error: message,
 			});
@@ -2363,30 +2726,135 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 		}
 	}
 
+	function scheduleNextTick(ctx: ExtensionContextLike, fn: () => void | Promise<void>): void {
+		if (typeof ctx.setTimeout === "function") {
+			ctx.setTimeout(() => { void fn(); }, 0);
+		} else {
+			setTimeout(() => { void fn(); }, 0);
+		}
+	}
+
+	function collectPiContinuationCleanupDrafts(
+		branch: readonly BranchEntryLike[],
+		existingDrafts: readonly PiBoundaryDraft[],
+	): PiBoundaryDraft[] {
+		const alreadyHidden = new Set<string>(withdrawnEntryIds);
+		for (const entry of branch) {
+			if (entry.type === "context_edit" && entry.replacement === null && entry.targetId) {
+				alreadyHidden.add(entry.targetId);
+			}
+		}
+		for (const draft of existingDrafts) {
+			if (draft.type === "context_edit" && draft.replacement === null) {
+				alreadyHidden.add(draft.targetId);
+			}
+		}
+		const out: PiBoundaryDraft[] = [];
+		for (const entry of branch) {
+			if (
+				entry.type === "custom_message" &&
+				entry.customType === RETRY_CONTINUE_CUSTOM_TYPE &&
+				!alreadyHidden.has(entry.id)
+			) {
+				alreadyHidden.add(entry.id);
+				withdrawnEntryIds.add(entry.id);
+				out.push({ type: "context_edit", targetId: entry.id, replacement: null });
+			}
+		}
+		return out;
+	}
+
+	async function handleSettledTreeTrigger(ctx: ExtensionContextLike): Promise<void> {
+		if (!isMainAgentContext(ctx)) return;
+		if (retryChain?.dispatching) return;
+
+		const treeCmdCtx = resolveAutoEngine() === "tree" ? armedCmdCtx : retryChain?.cmdCtx ?? null;
+		const target = findLatestAssistantLeaf(ctx);
+		if (!target || !target.message) {
+			if (retryChain && !retryChain.dispatching) {
+				activeContinuationTimestamp = null;
+				pendingStopContinuation = null;
+				await restoreOriginalModelIfNeeded(ctx, "aborted_or_error");
+			}
+			return;
+		}
+
+		const targetProviderSafety = Boolean(detectProviderSafetyRefusal(target.message));
+		if (
+			target.message.stopReason === "aborted" ||
+			(!targetProviderSafety &&
+				(target.message.stopReason === "error" || !extractAssistantText(target.message).trim()))
+		) {
+			if (retryChain && !retryChain.dispatching) {
+				activeContinuationTimestamp = null;
+				pendingStopContinuation = null;
+				await restoreOriginalModelIfNeeded(ctx, "aborted_or_error");
+			}
+			return;
+		}
+
+		if (!treeCmdCtx) {
+			return;
+		}
+
+		const cached = lookupCachedVerdict(target);
+		if (cached) {
+			if (!cached.withdraw) {
+				if (retryChain && !retryChain.dispatching) {
+					await restoreOriginalModelIfNeeded(ctx, "fallback_succeeded");
+				}
+				return;
+			}
+
+			pendingEntryId = target.id;
+			pendingVerdict = cached;
+			if (typeof target.message.timestamp === "number") {
+				withdrawnTimestamps.add(target.message.timestamp);
+			}
+
+			const targetId = target.id;
+			scheduleNextTick(ctx, () =>
+				executeTreeWithdrawal(treeCmdCtx, "auto", {
+					expectedEntryId: targetId,
+					verdict: cached,
+					allowRetry: true,
+				}),
+			);
+			return;
+		}
+
+		// Fallback if assistant_message was skipped or running on pi: evaluate asynchronously.
+		const targetId = target.id;
+		const targetMsg = target.message;
+		scheduleNextTick(ctx, async () => {
+			const branch = readBranchEntries(ctx);
+			const idx = branch.findIndex(e => e.id === targetId);
+			if (idx < 0) return;
+			const verdict = await evaluateAssistantMessage(targetMsg, ctx, branch.slice(0, idx));
+			cacheVerdict(verdict, targetMsg.timestamp, targetId);
+			if (!verdict.withdraw) {
+				if (retryChain && !retryChain.dispatching) {
+					await restoreOriginalModelIfNeeded(ctx, "fallback_succeeded");
+				}
+				return;
+			}
+			pendingEntryId = targetId;
+			pendingVerdict = verdict;
+			await executeTreeWithdrawal(treeCmdCtx, "auto", {
+				expectedEntryId: targetId,
+				verdict,
+				allowRetry: true,
+			});
+		});
+	}
+
 	pi.on("session_start", (_event, ctx) => {
-		if (ctx.agent.kind !== "main") return;
+		if (!isMainAgentContext(ctx)) return;
 		activeCwd = ctx.cwd;
 		resetSessionState();
 		rehydrateHiddenEntries(ctx);
 		attachRegistryListeners(ctx);
 		syncLivePluginSettings();
-		updateStatus(ctx);
-	});
-
-	pi.on("session_switch", (_event, ctx) => {
-		if (ctx.agent.kind !== "main") return;
-		activeCwd = ctx.cwd;
-		resetSessionState();
-		rehydrateHiddenEntries(ctx);
-		attachRegistryListeners(ctx);
-		syncLivePluginSettings();
-		updateStatus(ctx);
-	});
-
-	pi.on("session_clear", (_event, ctx) => {
-		if (ctx.agent.kind !== "main") return;
-		activeCwd = ctx.cwd;
-		resetSessionState();
 		updateStatus(ctx);
 	});
 
@@ -2397,7 +2865,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("before_agent_start", (_event, ctx) => {
-		if (ctx.agent.kind !== "main") return;
+		if (!isMainAgentContext(ctx)) return;
 		activeCwd = ctx.cwd;
 		syncLivePluginSettings();
 		updateStatus(ctx);
@@ -2405,10 +2873,11 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 
 	// Clear any leftover retry chain when the user submits a new manual non-command prompt.
 	pi.on("input", (event, ctx) => {
-		if (ctx.agent.kind !== "main") return;
+		if (!isMainAgentContext(ctx)) return;
 		activeCwd = ctx.cwd;
 		syncLivePluginSettings();
-		if (!event.text.trim().startsWith("/")) {
+		const inputText = typeof event.text === "string" ? event.text : "";
+		if (!inputText.trim().startsWith("/")) {
 			activeContinuationTimestamp = null;
 			pendingStopContinuation = null;
 			if (retryChain && !retryChain.dispatching) {
@@ -2421,7 +2890,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 	// Insert a non-LLM anchor after a bare user entry right before an assistant reply starts,
 	// so withdrawing that assistant entry via navigateTree(parentId) never rewinds past the user message.
 	pi.on("message_start", (event, ctx) => {
-		if (ctx.agent.kind !== "main") return;
+		if (!isMainAgentContext(ctx)) return;
 		const msg = asMessageLike(event.message);
 		if (msg?.role !== "assistant") return;
 		if (retryChain?.viaStopHook) {
@@ -2433,27 +2902,10 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 		}
 	});
 
-	// Run the judge once per finalized non-toolCall assistant reply BEFORE message_end, session_stop,
-	// agent_end, and ephemeral side turns (e.g. composer prediction). Never mutate content here.
-	pi.on("assistant_message", async (event, ctx) => {
-		if (ctx.agent.kind !== "main") return;
-		if (!effectiveEnabled()) return;
-		const msg = asMessageLike(event.message);
-		if (!msg || msg.role !== "assistant" || hasToolCalls(msg)) return;
-		const providerSafety = Boolean(detectProviderSafetyRefusal(msg));
-		if (!providerSafety) {
-			if (msg.stopReason === "aborted" || msg.stopReason === "error") return;
-			if (!extractAssistantText(msg).trim()) return;
-		}
-
-		const verdict = await evaluateAssistantMessage(msg, ctx);
-		cacheVerdict(verdict, msg.timestamp);
-	});
-
 	// Always filter withdrawn assistant messages (thinking + text) and stale internal stop-hook
 	// continuations from subsequent model requests (including after --resume).
 	pi.on("context", (event, ctx) => {
-		if (ctx.agent.kind !== "main") return;
+		if (!isMainAgentContext(ctx)) return;
 		const messages = event.messages;
 		if (!Array.isArray(messages) || messages.length === 0) return;
 
@@ -2517,128 +2969,208 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 		}
 	});
 
-	// Default-on main-session stop hook: works zero-config across ACP hosts (Chat UI / Bot),
-	// fresh TUI, RPC, and print mode. Yields to agent_end + navigateTree when armed in TUI/RPC.
-	pi.on("session_stop", async (_event, ctx) => {
-		if (ctx.agent.kind !== "main") return;
-		const engine = resolveAutoEngine();
-		if (engine !== "stop_hook") return;
-		if (retryChain && !retryChain.viaStopHook) return;
-
-		if (retryChain?.viaStopHook) {
-			retryChain.dispatching = false;
-		}
-
-		const target = findLatestAssistantLeaf(ctx);
-		const targetProviderSafety = target?.message ? Boolean(detectProviderSafetyRefusal(target.message)) : false;
-		if (
-			!target ||
-			!target.message ||
-			target.message.stopReason === "aborted" ||
-			(!targetProviderSafety &&
-				(target.message.stopReason === "error" || !extractAssistantText(target.message).trim()))
-		) {
-			if (retryChain?.viaStopHook) {
-				activeContinuationTimestamp = null;
-				pendingStopContinuation = null;
-				await restoreOriginalModelIfNeeded(ctx, "aborted_or_error");
-			}
-			return;
-		}
-
-		let verdict = lookupCachedVerdict(target);
-		if (!verdict) {
-			const branch = readBranchEntries(ctx);
-			const idx = branch.findIndex(e => e.id === target.id);
-			const priorBranch = idx >= 0 ? branch.slice(0, idx) : branch;
-			verdict = await evaluateAssistantMessage(target.message, ctx, priorBranch);
-			cacheVerdict(verdict, target.message.timestamp, target.id);
-		}
-
-		if (!verdict.withdraw) {
-			if (retryChain?.viaStopHook) {
-				activeContinuationTimestamp = null;
-				pendingStopContinuation = null;
-				await restoreOriginalModelIfNeeded(ctx, "fallback_succeeded");
-			}
-			return;
-		}
-
-		pendingEntryId = target.id;
-		pendingVerdict = verdict;
-		const liveModel = ctx.models.current();
-		const liveModelKey = liveModel ? modelKey(liveModel) : undefined;
-		if (typeof target.message.timestamp === "number") {
-			withdrawnTimestamps.add(target.message.timestamp);
-			persistHiddenTimestamp("assistant", target.message.timestamp, {
-				entryId: target.id,
-				model: liveModelKey,
-				method: verdict.method,
-				rule: verdict.rule,
-				reason: verdict.reason,
-			});
-		}
-
-		if (!effectiveRetryEnabled()) {
+	if (hostKind === "omp") {
+		pi.on("session_switch", (_event, ctx) => {
+			if (!isMainAgentContext(ctx)) return;
+			activeCwd = ctx.cwd;
+			resetSessionState();
+			rehydrateHiddenEntries(ctx);
+			attachRegistryListeners(ctx);
+			syncLivePluginSettings();
 			updateStatus(ctx);
-			if (ctx.hasUI) {
-				ctx.ui.notify(
-					`判别命中撤回（${verdict.reason || verdict.rule}）：已对模型屏蔽；执行 ${config.command ? `/${config.command}` : "快捷键"} 可清理会话树`,
-					"info",
-				);
+		});
+
+		pi.on("session_clear", (_event, ctx) => {
+			if (!isMainAgentContext(ctx)) return;
+			activeCwd = ctx.cwd;
+			resetSessionState();
+			updateStatus(ctx);
+		});
+
+		// Run the judge once per finalized non-toolCall assistant reply BEFORE message_end, session_stop,
+		// agent_end, and ephemeral side turns (e.g. composer prediction). Never mutate content here.
+		pi.on("assistant_message", async (event, ctx) => {
+			if (!isMainAgentContext(ctx)) return;
+			if (!effectiveEnabled()) return;
+			const msg = asMessageLike(event.message);
+			if (!msg || msg.role !== "assistant" || hasToolCalls(msg)) return;
+			const providerSafety = Boolean(detectProviderSafetyRefusal(msg));
+			if (!providerSafety) {
+				if (msg.stopReason === "aborted" || msg.stopReason === "error") return;
+				if (!extractAssistantText(msg).trim()) return;
 			}
-			return;
-		}
 
-		let activeChain = retryChain;
-		if (!activeChain && liveModel) {
-			activeChain = {
-				originalModel: liveModel,
-				originalModelKey: modelKey(liveModel),
-				originalThinkingLevel: pi.getThinkingLevel(),
-				triedModelKeys: new Set([modelKey(liveModel)]),
-				attempts: 0,
-				dispatching: false,
-				viaStopHook: true,
-			};
-		} else if (activeChain && liveModelKey) {
-			activeChain.triedModelKeys.add(liveModelKey);
-		}
+			const verdict = await evaluateAssistantMessage(msg, ctx);
+			cacheVerdict(verdict, msg.timestamp);
+		});
 
-		const maxRetries = effectiveMaxRetries();
-		const underCap = maxRetries === 0 || (activeChain ? activeChain.attempts < maxRetries : true);
-		const candidates = activeChain && underCap ? collectUntriedFallbackModels(ctx, activeChain.triedModelKeys) : [];
+		// Default-on main-session stop hook: works zero-config across ACP hosts (Chat UI / Bot),
+		// fresh TUI, RPC, and print mode. Yields to agent_end + navigateTree when armed in TUI/RPC.
+		pi.on("session_stop", async (_event, ctx) => {
+			if (!isMainAgentContext(ctx)) return;
+			const engine = resolveAutoEngine();
+			if (engine !== "stop_hook") return;
+			if (retryChain && !retryChain.viaStopHook) return;
 
-		let switchedModel: Model<Api> | undefined;
-		if (activeChain && candidates.length > 0) {
-			for (const candidate of candidates) {
-				activeChain.triedModelKeys.add(modelKey(candidate));
-				const ok = await pi.setModel(candidate);
-				if (ok) {
-					switchedModel = candidate;
-					break;
+			if (retryChain?.viaStopHook) {
+				retryChain.dispatching = false;
+			}
+
+			const target = findLatestAssistantLeaf(ctx);
+			const targetProviderSafety = target?.message ? Boolean(detectProviderSafetyRefusal(target.message)) : false;
+			if (
+				!target ||
+				!target.message ||
+				target.message.stopReason === "aborted" ||
+				(!targetProviderSafety &&
+					(target.message.stopReason === "error" || !extractAssistantText(target.message).trim()))
+			) {
+				if (retryChain?.viaStopHook) {
+					activeContinuationTimestamp = null;
+					pendingStopContinuation = null;
+					await restoreOriginalModelIfNeeded(ctx, "aborted_or_error");
 				}
-				pi.logger.warn("omp-reroute: pi.setModel returned false for fallback candidate", {
-					candidate: modelKey(candidate),
+				return;
+			}
+
+			let verdict = lookupCachedVerdict(target);
+			if (!verdict) {
+				const branch = readBranchEntries(ctx);
+				const idx = branch.findIndex(e => e.id === target.id);
+				const priorBranch = idx >= 0 ? branch.slice(0, idx) : branch;
+				verdict = await evaluateAssistantMessage(target.message, ctx, priorBranch);
+				cacheVerdict(verdict, target.message.timestamp, target.id);
+			}
+
+			if (!verdict.withdraw) {
+				if (retryChain?.viaStopHook) {
+					activeContinuationTimestamp = null;
+					pendingStopContinuation = null;
+					await restoreOriginalModelIfNeeded(ctx, "fallback_succeeded");
+				}
+				return;
+			}
+
+			pendingEntryId = target.id;
+			pendingVerdict = verdict;
+			const liveModel = getCurrentModel(ctx);
+			const liveModelKey = liveModel ? modelKey(liveModel) : undefined;
+			if (typeof target.message.timestamp === "number") {
+				withdrawnTimestamps.add(target.message.timestamp);
+				persistHiddenTimestamp("assistant", target.message.timestamp, {
+					entryId: target.id,
+					model: liveModelKey,
+					method: verdict.method,
+					rule: verdict.rule,
+					reason: verdict.reason,
 				});
 			}
-		}
 
-		if (switchedModel && activeChain) {
-			retryChain = activeChain;
-			retryChain.attempts += 1;
-			retryChain.dispatching = true;
+			if (!effectiveRetryEnabled()) {
+				updateStatus(ctx);
+				if (ctx.hasUI) {
+					ctx.ui.notify(
+						`判别命中撤回（${verdict.reason || verdict.rule}）：已对模型屏蔽；执行 ${config.command ? `/${config.command}` : "快捷键"} 可清理会话树`,
+						"info",
+					);
+				}
+				return;
+			}
 
-			const branch = readBranchEntries(ctx);
-			const plan = computeRollbackPlan(branch, target);
-			const switchedKey = modelKey(switchedModel);
-			const resendKind = plan.isOneStepRefusal ? "stop_hook_one_step" : "stop_hook_half_turn";
-			pendingStopContinuation = { keepActive: !plan.isOneStepRefusal };
+			let activeChain = retryChain;
+			if (!activeChain && liveModel) {
+				activeChain = {
+					originalModel: liveModel,
+					originalModelKey: modelKey(liveModel),
+					originalThinkingLevel: pi.getThinkingLevel(),
+					triedModelKeys: new Set([modelKey(liveModel)]),
+					attempts: 0,
+					dispatching: false,
+					viaStopHook: true,
+				};
+			} else if (activeChain && liveModelKey) {
+				activeChain.triedModelKeys.add(liveModelKey);
+			}
 
+			const maxRetries = effectiveMaxRetries();
+			const underCap = maxRetries === 0 || (activeChain ? activeChain.attempts < maxRetries : true);
+			const candidates = activeChain && underCap ? collectUntriedFallbackModels(ctx, activeChain.triedModelKeys) : [];
+
+			let switchedModel: ModelLike | undefined;
+			if (activeChain && candidates.length > 0) {
+				for (const candidate of candidates) {
+					activeChain.triedModelKeys.add(modelKey(candidate));
+					const ok = await pi.setModel(candidate);
+					if (ok) {
+						switchedModel = candidate;
+						break;
+					}
+					logger.warn("omp-reroute: pi.setModel returned false for fallback candidate", {
+						candidate: modelKey(candidate),
+					});
+				}
+			}
+
+			if (switchedModel && activeChain) {
+				retryChain = activeChain;
+				retryChain.attempts += 1;
+				retryChain.dispatching = true;
+
+				const branch = readBranchEntries(ctx);
+				const plan = computeRollbackPlan(branch, target);
+				const switchedKey = modelKey(switchedModel);
+				const resendKind = plan.isOneStepRefusal ? "stop_hook_one_step" : "stop_hook_half_turn";
+				pendingStopContinuation = { keepActive: !plan.isOneStepRefusal };
+
+				pi.appendEntry(RECORD_CUSTOM_TYPE, {
+					withdrawnEntryId: target.id,
+					source: "auto_stop_hook",
+					action: "hide_and_retry",
+					method: verdict.method,
+					judgeModel: verdict.judgeModel,
+					judgeThinking: verdict.judgeThinking,
+					judgeMs: verdict.durationMs,
+					judgeThinkingLen: verdict.thinkingLen,
+					rule: verdict.rule,
+					reason: verdict.reason,
+					originalModel: retryChain.originalModelKey,
+					switchedFrom: liveModelKey,
+					switchedTo: switchedKey,
+					attempt: retryChain.attempts,
+					resendKind,
+					withdrawnAt: Date.now(),
+				});
+
+				logger.info("omp-reroute: hid refusal, switched model via session_stop, and continued turn", {
+					switchedFrom: liveModelKey,
+					switchedTo: switchedKey,
+					attempt: retryChain.attempts,
+					resendKind,
+					withdrawnEntryId: target.id,
+				});
+
+				updateStatus(ctx);
+				if (ctx.hasUI) {
+					const detail = verdict.reason ? `（${verdict.reason}）` : "";
+					ctx.ui.notify(
+						`检测到拒绝${detail}，已屏蔽上下文并切至 ${switchedKey} 自动重发（第 ${retryChain.attempts} 次）`,
+						"info",
+					);
+				}
+
+				return {
+					continue: true,
+					additionalContext: plan.isOneStepRefusal ? ONE_STEP_STOP_CONTINUE_PROMPT : effectiveContinuePrompt(),
+				};
+			}
+
+			// Fallbacks exhausted or every switch failed -> settle cleanly and restore original model.
+			activeContinuationTimestamp = null;
+			pendingStopContinuation = null;
 			pi.appendEntry(RECORD_CUSTOM_TYPE, {
 				withdrawnEntryId: target.id,
 				source: "auto_stop_hook",
-				action: "hide_and_retry",
+				action: "hide_only_exhausted",
 				method: verdict.method,
 				judgeModel: verdict.judgeModel,
 				judgeThinking: verdict.judgeThinking,
@@ -2646,149 +3178,248 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 				judgeThinkingLen: verdict.thinkingLen,
 				rule: verdict.rule,
 				reason: verdict.reason,
-				originalModel: retryChain.originalModelKey,
-				switchedFrom: liveModelKey,
-				switchedTo: switchedKey,
-				attempt: retryChain.attempts,
-				resendKind,
 				withdrawnAt: Date.now(),
 			});
 
-			pi.logger.info("omp-reroute: hid refusal, switched model via session_stop, and continued turn", {
-				switchedFrom: liveModelKey,
-				switchedTo: switchedKey,
-				attempt: retryChain.attempts,
-				resendKind,
-				withdrawnEntryId: target.id,
-			});
-
+			const origKeyBeforeRestore = retryChain?.originalModelKey;
+			const restoredOrig = retryChain ? await restoreOriginalModelIfNeeded(ctx, "exhausted") : false;
 			updateStatus(ctx);
 			if (ctx.hasUI) {
 				const detail = verdict.reason ? `（${verdict.reason}）` : "";
-				ctx.ui.notify(
-					`检测到拒绝${detail}，已屏蔽上下文并切至 ${switchedKey} 自动重发（第 ${retryChain.attempts} 次）`,
-					"info",
-				);
+				const suffix = restoredOrig && origKeyBeforeRestore ? `，已切回原模型 ${origKeyBeforeRestore}` : "";
+				ctx.ui.notify(`检测到拒绝${detail}（已对模型屏蔽）；备选模型已全部尝试完毕${suffix}`, "warning");
 			}
-
-			return {
-				continue: true,
-				additionalContext: plan.isOneStepRefusal ? ONE_STEP_STOP_CONTINUE_PROMPT : effectiveContinuePrompt(),
-			};
-		}
-
-		// Fallbacks exhausted or every switch failed -> settle cleanly and restore original model.
-		activeContinuationTimestamp = null;
-		pendingStopContinuation = null;
-		pi.appendEntry(RECORD_CUSTOM_TYPE, {
-			withdrawnEntryId: target.id,
-			source: "auto_stop_hook",
-			action: "hide_only_exhausted",
-			method: verdict.method,
-			judgeModel: verdict.judgeModel,
-			judgeThinking: verdict.judgeThinking,
-			judgeMs: verdict.durationMs,
-			judgeThinkingLen: verdict.thinkingLen,
-			rule: verdict.rule,
-			reason: verdict.reason,
-			withdrawnAt: Date.now(),
 		});
 
-		const origKeyBeforeRestore = retryChain?.originalModelKey;
-		const restoredOrig = retryChain ? await restoreOriginalModelIfNeeded(ctx, "exhausted") : false;
-		updateStatus(ctx);
-		if (ctx.hasUI) {
-			const detail = verdict.reason ? `（${verdict.reason}）` : "";
-			const suffix = restoredOrig && origKeyBeforeRestore ? `，已切回原模型 ${origKeyBeforeRestore}` : "";
-			ctx.ui.notify(`检测到拒绝${detail}（已对模型屏蔽）；备选模型已全部尝试完毕${suffix}`, "warning");
-		}
-	});
+		// After the turn settles, trigger automatic navigateTree withdrawal + model switch/resend when armed
+		// in TUI/RPC, or handle cleanup/restore for tree-based retry chains and aborted stop-hook runs.
+		pi.on("agent_end", async (_event, ctx) => {
+			await handleSettledTreeTrigger(ctx);
+		});
+	} else {
+		// Pi default-on boundary hook: natively hides refused replies via context_edit(null),
+		// switches to fallback models, continues in-turn, and cleans up temporary continuations.
+		pi.on("agent_before_settle", async (event, ctx) => {
+			if (!isMainAgentContext(ctx)) return;
+			const engine = resolveAutoEngine();
+			if (engine !== "stop_hook") return;
+			if (retryChain && !retryChain.viaStopHook) return;
 
-	// After the turn settles, trigger automatic navigateTree withdrawal + model switch/resend when armed
-	// in TUI/RPC, or handle cleanup/restore for tree-based retry chains and aborted stop-hook runs.
-	pi.on("agent_end", async (_event, ctx) => {
-		if (ctx.agent.kind !== "main") return;
-		if (retryChain?.dispatching) return;
-
-		const treeCmdCtx = resolveAutoEngine() === "tree" ? armedCmdCtx : retryChain?.cmdCtx ?? null;
-		const target = findLatestAssistantLeaf(ctx);
-		if (!target || !target.message) {
-			if (retryChain && !retryChain.dispatching) {
-				activeContinuationTimestamp = null;
-				pendingStopContinuation = null;
-				await restoreOriginalModelIfNeeded(ctx, "aborted_or_error");
+			if (retryChain?.viaStopHook) {
+				retryChain.dispatching = false;
 			}
-			return;
-		}
 
-		const targetProviderSafety = Boolean(detectProviderSafetyRefusal(target.message));
-		if (
-			target.message.stopReason === "aborted" ||
-			(!targetProviderSafety &&
-				(target.message.stopReason === "error" || !extractAssistantText(target.message).trim()))
-		) {
-			if (retryChain && !retryChain.dispatching) {
-				activeContinuationTimestamp = null;
-				pendingStopContinuation = null;
-				await restoreOriginalModelIfNeeded(ctx, "aborted_or_error");
+			const existingDrafts = Array.isArray(event.entries) ? (event.entries as PiBoundaryDraft[]) : [];
+			const branch = readBranchEntries(ctx);
+			const target = findLatestAssistantLeaf(ctx);
+			const targetProviderSafety = target?.message ? Boolean(detectProviderSafetyRefusal(target.message)) : false;
+			if (
+				!target ||
+				!target.message ||
+				target.message.stopReason === "aborted" ||
+				(!targetProviderSafety &&
+					(target.message.stopReason === "error" || !extractAssistantText(target.message).trim()))
+			) {
+				const cleanupDrafts = collectPiContinuationCleanupDrafts(branch, existingDrafts);
+				if (retryChain?.viaStopHook) {
+					activeContinuationTimestamp = null;
+					pendingStopContinuation = null;
+					await restoreOriginalModelIfNeeded(ctx, "aborted_or_error");
+				}
+				if (cleanupDrafts.length > 0) {
+					return { entries: [...existingDrafts, ...cleanupDrafts] };
+				}
+				return;
 			}
-			return;
-		}
 
-		if (!treeCmdCtx) {
-			return;
-		}
+			let verdict = lookupCachedVerdict(target);
+			if (!verdict) {
+				const idx = branch.findIndex(e => e.id === target.id);
+				const priorBranch = idx >= 0 ? branch.slice(0, idx) : branch;
+				verdict = await evaluateAssistantMessage(target.message, ctx, priorBranch);
+				cacheVerdict(verdict, target.message.timestamp, target.id);
+			}
 
-		const cached = lookupCachedVerdict(target);
-		if (cached) {
-			if (!cached.withdraw) {
-				if (retryChain && !retryChain.dispatching) {
+			if (!verdict.withdraw) {
+				const cleanupDrafts = collectPiContinuationCleanupDrafts(branch, existingDrafts);
+				if (retryChain?.viaStopHook) {
+					activeContinuationTimestamp = null;
+					pendingStopContinuation = null;
 					await restoreOriginalModelIfNeeded(ctx, "fallback_succeeded");
+				}
+				if (cleanupDrafts.length > 0) {
+					return { entries: [...existingDrafts, ...cleanupDrafts] };
 				}
 				return;
 			}
 
 			pendingEntryId = target.id;
-			pendingVerdict = cached;
+			pendingVerdict = verdict;
+			withdrawnEntryIds.add(target.id);
 			if (typeof target.message.timestamp === "number") {
 				withdrawnTimestamps.add(target.message.timestamp);
 			}
 
-			const targetId = target.id;
-			ctx.setTimeout(() => {
-				void executeTreeWithdrawal(treeCmdCtx, "auto", {
-					expectedEntryId: targetId,
-					verdict: cached,
-					allowRetry: true,
-				});
-			}, 0);
-			return;
-		}
+			const liveModel = getCurrentModel(ctx);
+			const liveModelKey = liveModel ? modelKey(liveModel) : undefined;
+			const cleanupDrafts = collectPiContinuationCleanupDrafts(branch, existingDrafts);
+			const nextDrafts: PiBoundaryDraft[] = [
+				...existingDrafts,
+				...cleanupDrafts,
+				{ type: "context_edit", targetId: target.id, replacement: null },
+			];
 
-		// Fallback if assistant_message was skipped for any reason: evaluate asynchronously.
-		const targetId = target.id;
-		const targetMsg = target.message;
-		ctx.setTimeout(async () => {
-			const branch = readBranchEntries(ctx);
-			const idx = branch.findIndex(e => e.id === targetId);
-			if (idx < 0) return;
-			const verdict = await evaluateAssistantMessage(targetMsg, ctx, branch.slice(0, idx));
-			cacheVerdict(verdict, targetMsg.timestamp, targetId);
-			if (!verdict.withdraw) {
+			if (!effectiveRetryEnabled()) {
+				nextDrafts.push({
+					type: "custom",
+					customType: RECORD_CUSTOM_TYPE,
+					data: {
+						withdrawnEntryId: target.id,
+						source: "auto_before_settle",
+						action: "hide_only",
+						method: verdict.method,
+						judgeModel: verdict.judgeModel,
+						judgeThinking: verdict.judgeThinking,
+						judgeMs: verdict.durationMs,
+						judgeThinkingLen: verdict.thinkingLen,
+						rule: verdict.rule,
+						reason: verdict.reason,
+						withdrawnAt: Date.now(),
+					},
+				});
+				updateStatus(ctx);
+				if (ctx.hasUI) {
+					ctx.ui.notify(
+						`判别命中撤回（${verdict.reason || verdict.rule}）：已通过 context_edit 对模型屏蔽；执行 ${config.command ? `/${config.command}` : "快捷键"} 可清理会话树`,
+						"info",
+					);
+				}
+				return { entries: nextDrafts };
+			}
+
+			let activeChain = retryChain;
+			if (!activeChain && liveModel) {
+				activeChain = {
+					originalModel: liveModel,
+					originalModelKey: modelKey(liveModel),
+					originalThinkingLevel: pi.getThinkingLevel(),
+					triedModelKeys: new Set([modelKey(liveModel)]),
+					attempts: 0,
+					dispatching: false,
+					viaStopHook: true,
+				};
+			} else if (activeChain && liveModelKey) {
+				activeChain.triedModelKeys.add(liveModelKey);
+			}
+
+			const maxRetries = effectiveMaxRetries();
+			const underCap = maxRetries === 0 || (activeChain ? activeChain.attempts < maxRetries : true);
+			const candidates = activeChain && underCap ? collectUntriedFallbackModels(ctx, activeChain.triedModelKeys) : [];
+
+			let switchedModel: ModelLike | undefined;
+			if (activeChain && candidates.length > 0) {
+				for (const candidate of candidates) {
+					activeChain.triedModelKeys.add(modelKey(candidate));
+					const ok = await pi.setModel(candidate);
+					if (ok) {
+						switchedModel = candidate;
+						break;
+					}
+					logger.warn("omp-reroute: pi.setModel returned false for fallback candidate", {
+						candidate: modelKey(candidate),
+					});
+				}
+			}
+
+			if (switchedModel && activeChain) {
+				retryChain = activeChain;
+				retryChain.attempts += 1;
+				retryChain.dispatching = true;
+
+				const plan = computeRollbackPlan(branch, target);
+				const switchedKey = modelKey(switchedModel);
+				const resendKind = plan.isOneStepRefusal ? "pi_before_settle_one_step" : "pi_before_settle_half_turn";
+
+				nextDrafts.push({
+					type: "custom",
+					customType: RECORD_CUSTOM_TYPE,
+					data: {
+						withdrawnEntryId: target.id,
+						source: "auto_before_settle",
+						action: "hide_and_retry",
+						method: verdict.method,
+						judgeModel: verdict.judgeModel,
+						judgeThinking: verdict.judgeThinking,
+						judgeMs: verdict.durationMs,
+						judgeThinkingLen: verdict.thinkingLen,
+						rule: verdict.rule,
+						reason: verdict.reason,
+						originalModel: retryChain.originalModelKey,
+						switchedFrom: liveModelKey,
+						switchedTo: switchedKey,
+						attempt: retryChain.attempts,
+						resendKind,
+						withdrawnAt: Date.now(),
+					},
+				});
+
+				updateStatus(ctx);
+				if (ctx.hasUI) {
+					const detail = verdict.reason ? `（${verdict.reason}）` : "";
+					ctx.ui.notify(
+						`检测到拒绝${detail}，已屏蔽上下文并切至 ${switchedKey} 自动重发（第 ${retryChain.attempts} 次）`,
+						"info",
+					);
+				}
+
+				return { entries: nextDrafts, continue: true };
+			}
+
+			// Fallbacks exhausted or every switch failed -> settle cleanly and restore original model.
+			activeContinuationTimestamp = null;
+			pendingStopContinuation = null;
+			nextDrafts.push({
+				type: "custom",
+				customType: RECORD_CUSTOM_TYPE,
+				data: {
+					withdrawnEntryId: target.id,
+					source: "auto_before_settle",
+					action: "hide_only_exhausted",
+					method: verdict.method,
+					judgeModel: verdict.judgeModel,
+					judgeThinking: verdict.judgeThinking,
+					judgeMs: verdict.durationMs,
+					judgeThinkingLen: verdict.thinkingLen,
+					rule: verdict.rule,
+					reason: verdict.reason,
+					withdrawnAt: Date.now(),
+				},
+			});
+
+			const origKeyBeforeRestore = retryChain?.originalModelKey;
+			const restoredOrig = retryChain ? await restoreOriginalModelIfNeeded(ctx, "exhausted") : false;
+			updateStatus(ctx);
+			if (ctx.hasUI) {
+				const detail = verdict.reason ? `（${verdict.reason}）` : "";
+				const suffix = restoredOrig && origKeyBeforeRestore ? `，已切回原模型 ${origKeyBeforeRestore}` : "";
+				ctx.ui.notify(`检测到拒绝${detail}（已对模型屏蔽）；备选模型已全部尝试完毕${suffix}`, "warning");
+			}
+			return { entries: nextDrafts };
+		});
+
+		// Pi settled hook: handles armed /reroute tree-withdrawal mode once Pi is fully idle.
+		pi.on("agent_settled", async (event, ctx) => {
+			if (event.aborted) {
 				if (retryChain && !retryChain.dispatching) {
-					await restoreOriginalModelIfNeeded(ctx, "fallback_succeeded");
+					activeContinuationTimestamp = null;
+					pendingStopContinuation = null;
+					await restoreOriginalModelIfNeeded(ctx, "aborted_or_error");
 				}
 				return;
 			}
-			pendingEntryId = targetId;
-			pendingVerdict = verdict;
-			await executeTreeWithdrawal(treeCmdCtx, "auto", {
-				expectedEntryId: targetId,
-				verdict,
-				allowRetry: true,
-			});
-		}, 0);
-	});
+			await handleSettledTreeTrigger(ctx);
+		});
+	}
 
 	if (config.command) {
 		const cmdName = config.command;
@@ -2930,22 +3561,21 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 				if (sub === "status") {
 					activeCwd = ctx.cwd;
 					const pluginSnap = syncLivePluginSettings();
-					const live = ctx.models.current();
+					const live = getCurrentModel(ctx);
 					const fallbacks = effectiveFallbackModels();
 					const engine = resolveAutoEngine();
+					const defaultEngineTag =
+						hostKind === "pi"
+							? "default-on/agent-before-settle | Pi"
+							: `default-on/stop-hook${process.argv[2] === "acp" ? " | ACP" : ""}`;
 					const stateLabel =
 						engine === "tree"
 							? "enabled(tree+retry)"
 							: engine === "stop_hook"
-								? `enabled(default-on/stop-hook${process.argv[2] === "acp" ? " | ACP" : ""})`
+								? `enabled(${defaultEngineTag})`
 								: "disabled(off)";
-					const configuredOmpKeys: string[] = [];
-					for (const handle of Object.values(registryHandles)) {
-						if (handle && settingsScope && handle.isConfigured(settingsScope)) {
-							configuredOmpKeys.push(`${handle.id}(${handle.provenance(settingsScope)})`);
-						}
-					}
 					const lines = [
+						`宿主: ${hostKind}`,
 						`状态: ${stateLabel}`,
 						`当前模型: ${live ? modelKey(live) : "(未知)"}`,
 						`模式: ${effectiveMode()}`,
@@ -2955,12 +3585,26 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 						`字面标记: ${effectiveMarker() || "(未设置)"}`,
 						`待撤回: ${pendingEntryId ?? "无"}`,
 						`命令: /${cmdName} | 快捷键: ${config.shortcut || "off"}`,
-						`OMP插件设置 (/settings -> Plugins -> ${PLUGIN_NAME}): ${pluginSnap.loadedPaths.join(", ") || "(使用默认值)"}`,
-						`OMP config.yml (reroute.*): ${configuredOmpKeys.join(", ") || "(未覆盖)"}`,
-						`配置文件: ${config.loadedConfigPaths.join(", ") || "(内置默认)"}`,
 					];
+					if (hostKind === "omp") {
+						const configuredOmpKeys: string[] = [];
+						for (const handle of Object.values(registryHandles)) {
+							if (handle && settingsScope && handle.isConfigured(settingsScope)) {
+								configuredOmpKeys.push(`${handle.id}(${handle.provenance(settingsScope)})`);
+							}
+						}
+						lines.push(
+							`OMP插件设置 (/settings -> Plugins -> ${PLUGIN_NAME}): ${pluginSnap.loadedPaths.join(", ") || "(使用默认值)"}`,
+							`OMP config.yml (reroute.*): ${configuredOmpKeys.join(", ") || "(未覆盖)"}`,
+						);
+					} else {
+						lines.push(
+							`Pi热加载配置 (settings.json / reroute.json): ${pluginSnap.loadedPaths.join(", ") || "(未覆盖)"}`,
+						);
+					}
+					lines.push(`配置文件: ${config.loadedConfigPaths.join(", ") || "(内置默认)"}`);
 					if (ctx.hasUI) ctx.ui.notify(lines.join("\n"), "info");
-					pi.logger.info("omp-reroute: status", { summary: lines.join(" | ") });
+					logger.info("omp-reroute: status", { summary: lines.join(" | ") });
 					return;
 				}
 
@@ -3059,7 +3703,7 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 						"",
 					);
 					const summary = `dry-run: withdraw=${verdict.withdraw} | rule="${verdict.rule}" | reason="${verdict.reason}" | ${verdict.durationMs}ms | thinkingLen=${verdict.thinkingLen}`;
-					pi.logger.info("omp-reroute: dry-run test", { verdict });
+					logger.info("omp-reroute: dry-run test", { verdict });
 					if (ctx.hasUI) ctx.ui.notify(summary, verdict.error ? "warning" : "info");
 					return;
 				}
@@ -3078,11 +3722,17 @@ export default function ompRerouteExtension(pi: ExtensionAPI): void {
 		pi.registerShortcut(config.shortcut, {
 			description: "Arm auto-withdraw and withdraw/retry latest matched assistant reply",
 			handler: async ctx => {
+				runtimeEnabledOverride = true;
 				if (!hasCommandCapabilities(ctx)) {
-					if (ctx.hasUI) ctx.ui.notify("当前上下文不支持 navigateTree", "warning");
+					updateStatus(ctx);
+					if (ctx.hasUI) {
+						ctx.ui.notify(
+							`已开启自动拒绝检测与换模型（使用 /${config.command || DEFAULT_COMMAND} 可升级为树撤回）`,
+							"info",
+						);
+					}
 					return;
 				}
-				runtimeEnabledOverride = true;
 				if (process.argv[2] !== "acp") {
 					armedCmdCtx = ctx;
 				}

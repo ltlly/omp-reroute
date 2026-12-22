@@ -1,16 +1,17 @@
 # omp-reroute
 
-**omp-reroute** 是 [oh-my-pi (`omp`)](https://github.com/oh-my-pi/oh-my-pi) 的拒绝检测与自动切模续跑插件。
+**omp-reroute** 是同时适配 [oh-my-pi (`omp`)](https://github.com/oh-my-pi/oh-my-pi) 与 **Pi (`pi`)** 的拒绝检测与自动切模续跑插件。
 
-当主模型在单步回复或半程工具调用后触发安全/合规拒绝时，插件使用独立的快速判别模型（默认关闭思考以控制延迟与成本）或字面标记进行识别，将拒绝回复及其 `thinking` 块从上下文/会话树中撤回（保留此前已完成的工具调用与磁盘改动），按序切换至备选模型自动重发或续跑，并在完成后自动切回原模型。
+当主模型在单步回复或半程工具调用后触发安全/合规拒绝时，插件使用独立的快速判别模型（默认关闭思考以控制延迟与成本）、上游安全过滤直判或字面标记进行识别，将拒绝回复及其 `thinking` 块从上下文/会话树中撤回（保留此前已完成的工具调用与磁盘改动），按序切换至备选模型自动重发或续跑，并在完成后自动切回原模型。
 
-An `omp` plugin that detects AI refusals (via an independent judge model or literal marker), withdraws the refused assistant reply together with its thinking block without reverting earlier tool work, cascades through ordered fallback models, and restores the original model once completed.
+An `omp` & `pi` extension that detects AI refusals (via an independent judge model, built-in provider safety-filter detection, or literal marker), withdraws the refused assistant reply together with its thinking block without reverting earlier tool work, cascades through ordered fallback models, and restores the original model once completed.
 
 ## 特性 / Features
 
-- **默认全局生效**：同时支持 `omp` TUI、RPC、Print 模式以及 ACP 客户端（Chat UI / Bot）。
-  - 在 ACP / 默认运行模式下，通过 `session_stop` 钩子在单轮内完成屏蔽、换模型、同轮续跑与回切，并持久化屏蔽时间戳（`--resume` 后仍对模型完全不可见）。
-  - 在 TUI 中执行 `/reroute` 或快捷键 `Ctrl+Alt+R` 可升级为 `navigateTree` 物理树撤回（同时清理终端会话视图）。
+- **双宿主默认全局生效**：同一份插件同时支持 `omp`（TUI / RPC / Print / ACP）与 `pi`（TUI / RPC / JSON / Print）。
+  - 在 `omp` 默认/ACP 模式下，通过 `session_stop` 钩子在单轮内完成屏蔽、换模型、同轮续跑与回切，并持久化屏蔽时间戳（`--resume` 后仍对模型完全不可见）。
+  - 在 `pi` 默认模式下，通过 `agent_before_settle` + 原生 `context_edit` 将拒绝消息从投影上下文中持久化移除（`--session` / `--resume` 自动生效），同轮无缝切模续跑与回切。
+  - 在 TUI/RPC 中执行 `/reroute`（或 `omp` 下 `Ctrl+Alt+R`）可升级为 `navigateTree` 物理树撤回。
 - **只撤回拒绝消息，不回滚已完成任务**：半程工具调用后触发拒绝时，仅撤回最后的拒绝回复与思考块，保留工具结果并自动续跑；单步直接拒绝时以干净的用户消息重发。
 - **级联兜底 + 自动还原**：支持配置多个有序备选模型，全部耗尽或发生错误时干净停止并恢复原模型与思考等级，避免死循环。
 - **上游安全过滤直判降级**：自动识别 omp `agent executor error` 错误横幅及 `stopReason=error` 的 `errorMessage`（如 Gemini / OpenAI 内容安全过滤拒答），无需判别模型即按拒绝处理并切换备选模型；普通回复中仅提及相关字样不会误判。
@@ -19,24 +20,31 @@ An `omp` plugin that detects AI refusals (via an independent judge model or lite
 
 ## 安装 / Install
 
-### 从 GitHub 安装（推荐）
+### OMP 安装
 
 ```sh
+# 从 GitHub 安装（推荐）
 omp plugin install https://github.com/ltlly/omp-reroute.git
 omp plugin list
-```
 
-### 升级 / Upgrade
-
-```sh
+# 升级
 omp plugin upgrade omp-reroute
-```
 
-### 本地开发链接 / Local development
-
-```sh
+# 本地开发链接
 git clone https://github.com/ltlly/omp-reroute.git
 omp plugin link ./omp-reroute
+```
+
+### Pi 安装
+
+```sh
+# 从 GitHub 安装
+pi install https://github.com/ltlly/omp-reroute.git
+pi list
+
+# 本地目录安装或单次试用
+pi install ./omp-reroute
+pi -e ./omp-reroute
 ```
 
 ## 配置 / Configuration
@@ -80,9 +88,11 @@ reroute:
     continuePrompt: 请基于以上已完成的操作与工具结果，直接继续完成用户的原始请求。
 ```
 
-### 方式 3：独立 JSON 文件（可选）
+### 方式 3：Pi 配置与独立 JSON 文件（热生效）
 
-参考 [`config.example.json`](./config.example.json)，可放置于 `~/.omp/agent/reroute.json` 或通过 `OMP_REROUTE_CONFIG` 指定路径。
+- **Pi `settings.json`**：可在 `~/.pi/agent/settings.json` 或项目 `.pi/settings.json` 中写入 `"reroute": { ... }`（支持 `config.example.json` 嵌套结构或扁平字段），修改即刻热生效。
+- **独立 JSON 文件**：参考 [`config.example.json`](./config.example.json)，`omp` 默认读取 `~/.omp/agent/reroute.json`，`pi` 默认读取 `~/.pi/agent/reroute.json` 与项目 `.pi/reroute.json`（均支持运行时热重载），也可通过 `OMP_REROUTE_CONFIG` / `PI_REROUTE_CONFIG` 指定路径。
+- **环境变量**：下表所有 `OMP_REROUTE_*` 环境变量均同时支持 `PI_REROUTE_*` 别名。
 
 ### 设置项对照表
 
@@ -142,10 +152,11 @@ reroute:
 
 ## 验证 / Verification
 
-离线 Mock 测试套件无需任何外部模型密钥：
+离线 Mock 测试套件无需任何外部模型密钥（`mock` 会自动同时跑完 `omp` 与本机已安装的 `pi` 套件；也可单独运行 `pi` 套件）：
 
 ```sh
 python3 test/verify.py mock
+python3 test/verify.py pi
 ```
 
 如需针对真实模型运行端到端集成测试，通过环境变量指定本机可用模型：

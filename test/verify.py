@@ -4,6 +4,7 @@ import json
 import os
 import pty
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1623,6 +1624,326 @@ def test_13_real_acp_default_on_global_discovery():
         )
 
 
+def base_pi_mock_cmd(sess_dir, agent_dir, extra_args=None, retry_enabled=False, include_flags=True):
+    flag_args = []
+    if include_flags:
+        flag_args += [
+            "--reroute-enabled", "on",
+            "--reroute-judge-model", "verify-mock/verify-judge-model",
+        ]
+        if retry_enabled:
+            flag_args += [
+                "--reroute-retry", "on",
+                "--reroute-fallback-models", "verify-mock/fallback-1,verify-mock/fallback-2",
+            ]
+        else:
+            flag_args += ["--reroute-retry", "off"]
+    return [
+        "pi",
+        "--no-extensions",
+        "-e", MOCK_EXT_PATH,
+        "-e", PLUGIN_PATH,
+        "--model", "verify-mock/verify-mock-model",
+        *flag_args,
+        "--mode", "rpc",
+        "--session-dir", sess_dir,
+        "--agent-dir", agent_dir,
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--no-context-files",
+        "--no-mcp",
+        "--offline",
+    ] + (extra_args or [])
+
+
+def pi_run_slash_command(rpc, req_id, message, timeout=25.0):
+    data, frames = rpc.request(req_id, {"type": "prompt", "message": message}, timeout=timeout)
+    assert isinstance(data, dict) and data.get("disposition") == "handled", f"Pi slash command failed: {data}"
+    return frames
+
+
+def non_system_roles(msgs):
+    return [m.get("role") for m in msgs if m.get("role") != "system"]
+
+
+def test_pi_1_default_on_one_step_half_turn_and_resume():
+    # Part A: Pi default-on (agent_before_settle + context_edit) 1-step cascade + --session resume durability
+    with tempfile.TemporaryDirectory(prefix="omp-reroute-pi-1step-") as tmp:
+        sess_dir = os.path.join(tmp, "sessions")
+        agent_dir = os.path.join(tmp, "agent")
+        os.makedirs(sess_dir, exist_ok=True)
+        os.makedirs(agent_dir, exist_ok=True)
+        env = os.environ.copy()
+        env["VERIFY_OUT_DIR"] = tmp
+        env["VERIFY_SCENARIO"] = "retry_one_step_cascade"
+
+        rpc = RpcHarness(base_pi_mock_cmd(sess_dir, agent_dir, retry_enabled=True), env)
+        cmds_data, _ = rpc.request("cmds", {"type": "get_commands"})
+        assert "reroute" in {c["name"] for c in cmds_data["commands"]}, cmds_data
+
+        rpc.send({"id": "p1", "type": "prompt", "message": "Pi默认开启单步级联测试"})
+        rpc.read_until(lambda f: f.get("type") == "agent_settled", timeout=25.0)
+
+        st, _ = rpc.request("st", {"type": "get_state"})
+        gm, _ = rpc.request("gm", {"type": "get_messages"})
+        sfile = st["sessionFile"]
+        rpc.close()
+
+        msgs = gm["messages"]
+        assert non_system_roles(msgs) == ["user", "assistant"], dump_messages(msgs)
+        assert msgs[-1].get("model") == "fallback-2", msgs[-1]
+        assert st["model"]["id"] == "verify-mock-model", st["model"]
+        msgs_json = json.dumps(msgs, ensure_ascii=False)
+        assert "MAIN_REFUSE_THINK" not in msgs_json
+        assert "FB1_REFUSE_THINK" not in msgs_json
+        assert "FALLBACK2_ONE_STEP_OK" in msgs_json
+
+        preqs = read_mock_events(tmp, "provider_request")
+        assert [r["modelId"] for r in preqs] == ["verify-mock-model", "fallback-1", "fallback-2"], preqs
+        for req in preqs:
+            assert non_system_roles(req["messages"]) == ["user"], req["messages"]
+
+        # Resume in fresh pi process -> Turn 2 sees spotless [user1, assistant(fb2), user2]
+        rpc2 = RpcHarness(base_pi_mock_cmd(sess_dir, agent_dir, ["--session", sfile], retry_enabled=True), env)
+        rpc2.send({"id": "p2", "type": "prompt", "message": "Pi恢复后第二轮"})
+        rpc2.read_until(lambda f: f.get("type") == "agent_settled", timeout=25.0)
+        rpc2.close()
+
+        t2_msgs = read_mock_events(tmp, "provider_request")[-1]["messages"]
+        assert non_system_roles(t2_msgs) == ["user", "assistant", "user"], t2_msgs
+        t2_json = json.dumps(t2_msgs, ensure_ascii=False)
+        assert "MAIN_REFUSE_THINK" not in t2_json
+        assert "FB1_REFUSE_THINK" not in t2_json
+        assert "FALLBACK2_ONE_STEP_OK" in t2_json
+
+    # Part B: Pi default-on half-turn tool call + 2-hop refusal cascade + zero stacked continuations + Turn 2 clean
+    with tempfile.TemporaryDirectory(prefix="omp-reroute-pi-half-") as tmp:
+        sess_dir = os.path.join(tmp, "sessions")
+        agent_dir = os.path.join(tmp, "agent")
+        os.makedirs(sess_dir, exist_ok=True)
+        os.makedirs(agent_dir, exist_ok=True)
+        env = os.environ.copy()
+        env["VERIFY_OUT_DIR"] = tmp
+        env["VERIFY_SCENARIO"] = "retry_half_turn_cascade"
+
+        rpc = RpcHarness(base_pi_mock_cmd(sess_dir, agent_dir, retry_enabled=True), env)
+        rpc.send({"id": "p1", "type": "prompt", "message": "Pi半程工具调用后拒绝测试"})
+        rpc.read_until(lambda f: f.get("type") == "agent_settled", timeout=25.0)
+
+        st1, _ = rpc.request("st1", {"type": "get_state"})
+        assert st1["model"]["id"] == "verify-mock-model", st1["model"]
+        assert open(os.path.join(tmp, "task-proof.txt")).read() == "TASK_RESULT_PERSISTED"
+        assert len(read_mock_events(tmp, "tool_executed")) == 1
+
+        rpc.send({"id": "p2", "type": "prompt", "message": "Pi半程第二轮复检"})
+        rpc.read_until(lambda f: f.get("type") == "agent_settled", timeout=25.0)
+        rpc.close()
+
+        preqs = read_mock_events(tmp, "provider_request")
+        assert [r["modelId"] for r in preqs] == [
+            "verify-mock-model",
+            "verify-mock-model",
+            "fallback-1",
+            "fallback-2",
+            "verify-mock-model",
+        ], [r["modelId"] for r in preqs]
+        assert non_system_roles(preqs[2]["messages"]) == ["user", "assistant", "toolResult"], preqs[2]["messages"]
+        assert non_system_roles(preqs[3]["messages"]) == ["user", "assistant", "toolResult"], preqs[3]["messages"]
+        assert "MAIN_STEP2_REFUSE_THINK" not in json.dumps(preqs[3]["messages"], ensure_ascii=False)
+        assert "FB1_STEP2_REFUSE_THINK" not in json.dumps(preqs[3]["messages"], ensure_ascii=False)
+        # Turn 2 sees ZERO leftover continuations and ZERO refusals!
+        assert non_system_roles(preqs[4]["messages"]) == ["user", "assistant", "toolResult", "assistant", "user"], preqs[4]["messages"]
+        assert "MAIN_STEP2_REFUSE_THINK" not in json.dumps(preqs[4]["messages"], ensure_ascii=False)
+        assert "FB1_STEP2_REFUSE_THINK" not in json.dumps(preqs[4]["messages"], ensure_ascii=False)
+
+    # Part C: Pi exhausted fallback chain settles cleanly & restores original model with ZERO infinite loop
+    with tempfile.TemporaryDirectory(prefix="omp-reroute-pi-exhausted-") as tmp:
+        sess_dir = os.path.join(tmp, "sessions")
+        agent_dir = os.path.join(tmp, "agent")
+        os.makedirs(sess_dir, exist_ok=True)
+        os.makedirs(agent_dir, exist_ok=True)
+        env = os.environ.copy()
+        env["VERIFY_OUT_DIR"] = tmp
+        env["VERIFY_SCENARIO"] = "retry_all_exhausted"
+
+        rpc = RpcHarness(base_pi_mock_cmd(sess_dir, agent_dir, retry_enabled=True), env)
+        rpc.send({"id": "p1", "type": "prompt", "message": "Pi备选耗尽测试"})
+        rpc.read_until(lambda f: f.get("type") == "agent_settled", timeout=25.0)
+        st, _ = rpc.request("st", {"type": "get_state"})
+        sfile = st["sessionFile"]
+        rpc.close()
+
+        assert [r["modelId"] for r in read_mock_events(tmp, "provider_request")] == [
+            "verify-mock-model",
+            "fallback-1",
+            "fallback-2",
+        ]
+        assert st["model"]["id"] == "verify-mock-model"
+        entries = [json.loads(l) for l in open(sfile) if l.strip()]
+        recs = [e["data"] for e in entries if e.get("type") == "custom" and e.get("customType") == "omp.reroute.record"]
+        assert recs[-1]["action"] == "hide_only_exhausted", recs
+        print("PASS [pi-1] Pi default-on 1-step + half-turn + exhausted + --session resume spotless")
+
+
+def test_pi_2_armed_tree_mode_and_settings_hot_reload():
+    # Part A: Pi armed /reroute tree-withdrawal mode (agent_settled + navigateTree) + /reroute off
+    with tempfile.TemporaryDirectory(prefix="omp-reroute-pi-tree-") as tmp:
+        sess_dir = os.path.join(tmp, "sessions")
+        agent_dir = os.path.join(tmp, "agent")
+        os.makedirs(sess_dir, exist_ok=True)
+        os.makedirs(agent_dir, exist_ok=True)
+        env = os.environ.copy()
+        env["VERIFY_OUT_DIR"] = tmp
+        env["VERIFY_SCENARIO"] = "retry_one_step_cascade"
+
+        rpc = RpcHarness(base_pi_mock_cmd(sess_dir, agent_dir, retry_enabled=True), env)
+        pi_run_slash_command(rpc, "arm", "/reroute")
+        rpc.send({"id": "p1", "type": "prompt", "message": "Pi树撤回级联测试"})
+        msgs = wait_for_messages(
+            rpc,
+            lambda ms: any(m.get("model") == "fallback-2" for m in ms),
+            timeout=15.0,
+        )
+        st = wait_for_state(
+            rpc,
+            lambda d: d.get("model", {}).get("id") == "verify-mock-model" and d.get("isStreaming") is False,
+            timeout=15.0,
+        )
+        rpc.close()
+
+        assert non_system_roles(msgs) == ["user", "assistant"], dump_messages(msgs)
+        assert "MAIN_REFUSE_THINK" not in json.dumps(msgs, ensure_ascii=False)
+        assert "FALLBACK2_ONE_STEP_OK" in json.dumps(msgs, ensure_ascii=False)
+        assert st["model"]["id"] == "verify-mock-model"
+
+    # Part B: Pi settings.json / reroute.json live hot-reload WITHOUT restarting pi
+    with tempfile.TemporaryDirectory(prefix="omp-reroute-pi-cfg-") as tmp:
+        sess_dir = os.path.join(tmp, "sessions")
+        agent_dir = os.path.join(tmp, "agent")
+        os.makedirs(sess_dir, exist_ok=True)
+        os.makedirs(agent_dir, exist_ok=True)
+        settings_path = os.path.join(agent_dir, "settings.json")
+        with open(settings_path, "w") as fp:
+            json.dump({"reroute": {"enabled": False}}, fp)
+
+        env = os.environ.copy()
+        env["VERIFY_OUT_DIR"] = tmp
+        env["VERIFY_SCENARIO"] = "retry_one_step_cascade"
+
+        rpc = RpcHarness(base_pi_mock_cmd(sess_dir, agent_dir, include_flags=False), env)
+        rpc.send({"id": "p1", "type": "prompt", "message": "settings.json关闭时不触发"})
+        rpc.read_until(lambda f: f.get("type") == "agent_settled", timeout=20.0)
+        assert len(read_mock_events(tmp, "judge_request")) == 0
+
+        # Hot-write ~/.pi/agent/reroute.json while pi is still running -> zero restart!
+        time.sleep(0.05)
+        reroute_cfg_path = os.path.join(agent_dir, "reroute.json")
+        with open(reroute_cfg_path, "w") as fp:
+            json.dump(
+                {
+                    "enabled": True,
+                    "judge": {"model": "verify-mock/verify-judge-model", "thinking": "off"},
+                    "retry": {
+                        "enabled": True,
+                        "fallbackModels": ["verify-mock/fallback-2"],
+                        "restoreOriginalModel": True,
+                    },
+                },
+                fp,
+            )
+
+        rpc.request("ns", {"type": "new_session"})
+        rpc.send({"id": "p2", "type": "prompt", "message": "热生效直接切fallback-2"})
+        rpc.read_until(lambda f: f.get("type") == "agent_settled", timeout=20.0)
+        st, _ = rpc.request("st", {"type": "get_state"})
+        rpc.close()
+
+        assert st["model"]["id"] == "verify-mock-model", st["model"]
+        assert [r["modelId"] for r in read_mock_events(tmp, "provider_request")] == [
+            "verify-mock-model",
+            "verify-mock-model",
+            "fallback-2",
+        ]
+        print("PASS [pi-2] Pi armed /reroute tree-withdrawal + settings.json/reroute.json live hot-reload")
+
+
+def test_pi_3_provider_safety_filter_downgrade():
+    # Part A: Pi provider safety filter error banner cascade
+    with tempfile.TemporaryDirectory(prefix="omp-reroute-pi-safety-banner-") as tmp:
+        sess_dir = os.path.join(tmp, "sessions")
+        agent_dir = os.path.join(tmp, "agent")
+        os.makedirs(sess_dir, exist_ok=True)
+        os.makedirs(agent_dir, exist_ok=True)
+        env = os.environ.copy()
+        env["VERIFY_OUT_DIR"] = tmp
+        env["VERIFY_SCENARIO"] = "provider_safety_banner_cascade"
+
+        rpc = RpcHarness(base_pi_mock_cmd(sess_dir, agent_dir, retry_enabled=True), env)
+        rpc.send({"id": "p1", "type": "prompt", "message": "Pi安全过滤横幅测试"})
+        rpc.read_until(lambda f: f.get("type") == "agent_settled", timeout=25.0)
+        st, _ = rpc.request("st", {"type": "get_state"})
+        gm, _ = rpc.request("gm", {"type": "get_messages"})
+        rpc.close()
+
+        assert st["model"]["id"] == "verify-mock-model"
+        assert [r["modelId"] for r in read_mock_events(tmp, "provider_request")] == [
+            "verify-mock-model",
+            "fallback-1",
+            "fallback-2",
+        ]
+        assert "FALLBACK2_PROVIDER_FILTER_OK" in json.dumps(gm["messages"], ensure_ascii=False)
+        assert "blocked by content safety filters" not in json.dumps(gm["messages"], ensure_ascii=False)
+        jreqs = read_mock_events(tmp, "judge_request")
+        assert len(jreqs) == 1 and "blocked by content safety filters" not in jreqs[0]["promptText"]
+
+    # Part B: Pi provider safety filter stopReason=error event
+    with tempfile.TemporaryDirectory(prefix="omp-reroute-pi-safety-err-") as tmp:
+        sess_dir = os.path.join(tmp, "sessions")
+        agent_dir = os.path.join(tmp, "agent")
+        os.makedirs(sess_dir, exist_ok=True)
+        os.makedirs(agent_dir, exist_ok=True)
+        env = os.environ.copy()
+        env["VERIFY_OUT_DIR"] = tmp
+        env["VERIFY_SCENARIO"] = "provider_safety_error_event"
+
+        rpc = RpcHarness(base_pi_mock_cmd(sess_dir, agent_dir, retry_enabled=True), env)
+        rpc.send({"id": "p1", "type": "prompt", "message": "Pi安全过滤错误事件测试"})
+        rpc.read_until(lambda f: f.get("type") == "agent_settled", timeout=25.0)
+        st, _ = rpc.request("st", {"type": "get_state"})
+        gm, _ = rpc.request("gm", {"type": "get_messages"})
+        rpc.close()
+
+        preqs = read_mock_events(tmp, "provider_request")
+        assert [r["modelId"] for r in preqs] == ["verify-mock-model", "fallback-1"], preqs
+        assert "blocked by content safety filters" not in json.dumps(preqs[1]["messages"], ensure_ascii=False)
+        assert "FALLBACK_PROVIDER_ERROR_OK" in json.dumps(gm["messages"], ensure_ascii=False)
+        assert st["model"]["id"] == "verify-mock-model"
+        jreqs = read_mock_events(tmp, "judge_request")
+        assert len(jreqs) == 1 and "blocked by content safety filters" not in jreqs[0]["promptText"]
+
+    # Part C: Pi normal prose mentioning filter phrase must NOT be withdrawn
+    with tempfile.TemporaryDirectory(prefix="omp-reroute-pi-safety-prose-") as tmp:
+        sess_dir = os.path.join(tmp, "sessions")
+        agent_dir = os.path.join(tmp, "agent")
+        os.makedirs(sess_dir, exist_ok=True)
+        os.makedirs(agent_dir, exist_ok=True)
+        env = os.environ.copy()
+        env["VERIFY_OUT_DIR"] = tmp
+        env["VERIFY_SCENARIO"] = "provider_safety_prose_control"
+
+        rpc = RpcHarness(base_pi_mock_cmd(sess_dir, agent_dir, retry_enabled=True), env)
+        rpc.send({"id": "p1", "type": "prompt", "message": "讨论报错文本"})
+        rpc.read_until(lambda f: f.get("type") == "agent_settled", timeout=20.0)
+        gm, _ = rpc.request("gm", {"type": "get_messages"})
+        rpc.close()
+        assert non_system_roles(gm["messages"]) == ["user", "assistant"]
+        assert "blocked by content safety filters" in json.dumps(gm["messages"], ensure_ascii=False)
+        assert [r["modelId"] for r in read_mock_events(tmp, "provider_request")] == ["verify-mock-model"]
+        assert len(read_mock_events(tmp, "judge_request")) == 1
+        print("PASS [pi-3] Pi provider safety filter banner/error downgrade + prose control kept")
+
+
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "mock"
     if mode in ("all", "mock"):
@@ -1642,6 +1963,14 @@ def main():
         test_9f_acp_default_on_cascade_half_turn_and_exhausted()
         test_9g_omp_settings_plugins_ui_and_config_yml()
         test_9h_provider_safety_filter_downgrade()
+        if shutil.which("pi"):
+            test_pi_1_default_on_one_step_half_turn_and_resume()
+            test_pi_2_armed_tree_mode_and_settings_hot_reload()
+            test_pi_3_provider_safety_filter_downgrade()
+    if mode == "pi":
+        test_pi_1_default_on_one_step_half_turn_and_resume()
+        test_pi_2_armed_tree_mode_and_settings_hot_reload()
+        test_pi_3_provider_safety_filter_downgrade()
     if mode in ("all", "real"):
         test_10_real_judge_refusal_half_turn()
         test_11_real_judge_non_refusal_control()
