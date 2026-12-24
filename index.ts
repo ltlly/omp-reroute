@@ -52,10 +52,12 @@ interface ModelRegistryLike {
 interface ExtensionContextLike {
 	cwd: string;
 	hasUI: boolean;
+	mode?: string;
 	ui: {
 		notify(message: string, type?: "info" | "warning" | "error"): void;
 		setStatus(key: string, text: string | undefined): void;
 		setEditorText(text: string): void;
+		getEditorText?(): string;
 	};
 	sessionManager: {
 		getBranch(): unknown;
@@ -81,7 +83,11 @@ interface ExtensionCommandContextLike extends ExtensionContextLike {
 interface ExtensionAPILike {
 	cwd?: string;
 	logger?: LoggerLike;
-	pi?: { settings?: unknown };
+	runtime?: unknown;
+	pi?: {
+		settings?: unknown;
+		ExtensionRunner?: { prototype?: Record<string, unknown> };
+	};
 	setLabel?(...args: unknown[]): void;
 	getSettings?(): Record<string, unknown>;
 	registerFlag(name: string, options: { description?: string; type: "string" | "boolean"; default?: string | boolean }): void;
@@ -106,6 +112,152 @@ interface ExtensionAPILike {
 interface OmpConfigRegistryLike {
 	lookup(id: string): unknown;
 	register(definition: Record<string, unknown>): unknown;
+}
+
+interface OmpExtensionRunnerLike {
+	runtime?: unknown;
+	createCommandContext(): unknown;
+}
+
+interface OmpRunnerMeta {
+	runner: OmpExtensionRunnerLike;
+	mode?: string;
+	hasNav: boolean;
+}
+
+interface PiExtensionRunnerLike {
+	sessionManager?: unknown;
+	mode?: string;
+	createCommandContext(): unknown;
+}
+
+interface PiRunnerMeta {
+	runner: PiExtensionRunnerLike;
+	hasBoundNav: boolean;
+}
+
+const OMP_RUNNERS_BY_RUNTIME_SYM = Symbol.for("omp.reroute.ompRunnersByRuntime.v1");
+const OMP_RUNNER_HOOKED_SYM = Symbol.for("omp.reroute.ompRunnerHooked.v1");
+const PI_RUNNERS_BY_SM_SYM = Symbol.for("omp.reroute.piRunnersBySessionManager.v1");
+const PI_RUNNER_HOOKED_SYM = Symbol.for("omp.reroute.piRunnerHooked.v1");
+
+function getGlobalWeakMap<K extends object, V>(sym: symbol): WeakMap<K, V> {
+	const g = globalThis as Record<symbol, unknown>;
+	let map = g[sym];
+	if (!(map instanceof WeakMap)) {
+		map = new WeakMap<K, V>();
+		g[sym] = map;
+	}
+	return map as WeakMap<K, V>;
+}
+
+function installOmpRunnerCapture(pi: ExtensionAPILike, logger: LoggerLike): void {
+	try {
+		const proto = pi.pi?.ExtensionRunner?.prototype;
+		if (!proto || typeof proto !== "object") return;
+		const protoAny = proto as Record<string | symbol, unknown>;
+		if (protoAny[OMP_RUNNER_HOOKED_SYM]) return;
+
+		const runnersByRuntime = getGlobalWeakMap<object, OmpRunnerMeta>(OMP_RUNNERS_BY_RUNTIME_SYM);
+		const origInitialize = protoAny.initialize;
+		if (typeof origInitialize === "function") {
+			protoAny.initialize = function (this: OmpExtensionRunnerLike, ...args: unknown[]) {
+				const res = (origInitialize as (...a: unknown[]) => unknown).apply(this, args);
+				try {
+					const rt = this?.runtime;
+					if (rt && typeof rt === "object") {
+						const cmdActions = args[2] as { navigateTree?: unknown; waitForIdle?: unknown } | undefined;
+						const mode = typeof args[4] === "string" ? args[4] : undefined;
+						const hasNav =
+							typeof cmdActions?.navigateTree === "function" &&
+							typeof cmdActions?.waitForIdle === "function";
+						runnersByRuntime.set(rt, { runner: this, mode, hasNav });
+					}
+				} catch {
+					// Never interfere with host runner initialization
+				}
+				return res;
+			};
+		}
+
+		const origCreateContext = protoAny.createContext;
+		if (typeof origCreateContext === "function") {
+			protoAny.createContext = function (this: OmpExtensionRunnerLike, ...args: unknown[]) {
+				try {
+					const rt = this?.runtime;
+					if (rt && typeof rt === "object" && !runnersByRuntime.has(rt)) {
+						runnersByRuntime.set(rt, { runner: this, hasNav: true });
+					}
+				} catch {
+					// Ignore
+				}
+				return (origCreateContext as (...a: unknown[]) => unknown).apply(this, args);
+			};
+		}
+
+		protoAny[OMP_RUNNER_HOOKED_SYM] = true;
+	} catch (error) {
+		logger.warn("omp-reroute: failed to attach OMP ExtensionRunner auto-tree capture", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+
+function lookupOmpRunnerMeta(pi: ExtensionAPILike): OmpRunnerMeta | undefined {
+	const rt = pi.runtime;
+	if (!rt || typeof rt !== "object") return undefined;
+	return getGlobalWeakMap<object, OmpRunnerMeta>(OMP_RUNNERS_BY_RUNTIME_SYM).get(rt);
+}
+
+async function installPiRunnerCapture(logger: LoggerLike): Promise<void> {
+	try {
+		let proto: Record<string | symbol, unknown> | undefined;
+		// Host-specific virtual packages differ between pi distributions and are absent under omp.
+		for (const spec of ["@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent"]) {
+			try {
+				const mod = (await import(spec)) as { ExtensionRunner?: { prototype?: Record<string | symbol, unknown> } };
+				if (mod?.ExtensionRunner?.prototype && typeof mod.ExtensionRunner.prototype === "object") {
+					proto = mod.ExtensionRunner.prototype;
+					break;
+				}
+			} catch {
+				// Try next host package
+			}
+		}
+		if (!proto || proto[PI_RUNNER_HOOKED_SYM]) return;
+
+		const runnersBySm = getGlobalWeakMap<object, PiRunnerMeta>(PI_RUNNERS_BY_SM_SYM);
+		const origBind = proto.bindCommandContext;
+		if (typeof origBind === "function") {
+			proto.bindCommandContext = function (this: PiExtensionRunnerLike, ...args: unknown[]) {
+				const res = (origBind as (...a: unknown[]) => unknown).apply(this, args);
+				try {
+					const sm = this?.sessionManager;
+					if (sm && typeof sm === "object") {
+						const actions = args[0] as { navigateTree?: unknown; waitForIdle?: unknown } | undefined;
+						const hasBoundNav =
+							typeof actions?.navigateTree === "function" &&
+							typeof actions?.waitForIdle === "function";
+						runnersBySm.set(sm, { runner: this, hasBoundNav });
+					}
+				} catch {
+					// Never interfere with host command-context binding
+				}
+				return res;
+			};
+		}
+
+		proto[PI_RUNNER_HOOKED_SYM] = true;
+	} catch (error) {
+		logger.warn("omp-reroute: failed to attach Pi ExtensionRunner auto-tree capture", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+
+function lookupPiRunnerMeta(sessionManager: unknown): PiRunnerMeta | undefined {
+	if (!sessionManager || typeof sessionManager !== "object") return undefined;
+	return getGlobalWeakMap<object, PiRunnerMeta>(PI_RUNNERS_BY_SM_SYM).get(sessionManager);
 }
 
 type CompleteSimpleFn = (
@@ -1516,6 +1668,9 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 	const logger: LoggerLike = hostKind === "omp" && pi.logger ? pi.logger : NOOP_LOGGER;
 	if (hostKind === "omp") {
 		pi.setLabel?.("OMP Reroute");
+		installOmpRunnerCapture(pi, logger);
+	} else {
+		await installPiRunnerCapture(logger);
 	}
 
 	const pluginDir = path.dirname(fileURLToPath(import.meta.url));
@@ -1583,6 +1738,9 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 	let runtimeMaxRetriesOverride: number | null = null;
 
 	let armedCmdCtx: ExtensionCommandContextLike | null = null;
+	let autoTreeDisabledForSession = false;
+	let lastObservedMode: string | undefined;
+	let lastSessionManager: unknown;
 	let withdrawInFlight = false;
 	let pendingEntryId: string | null = null;
 	let pendingVerdict: JudgeVerdict | null = null;
@@ -1683,9 +1841,60 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 		return config.enabled;
 	}
 
-	function resolveAutoEngine(): "off" | "tree" | "stop_hook" {
+	function observeContextMeta(ctx?: ExtensionContextLike): void {
+		if (!ctx) return;
+		if (typeof ctx.mode === "string" && ctx.mode) {
+			lastObservedMode = ctx.mode;
+		}
+		if (ctx.sessionManager && typeof ctx.sessionManager === "object") {
+			lastSessionManager = ctx.sessionManager;
+		}
+	}
+
+	function isAutoTreeModeAllowed(ctx?: ExtensionContextLike): boolean {
+		if (process.argv[2] === "acp") return false;
+		const mode =
+			(typeof ctx?.mode === "string" && ctx.mode ? ctx.mode : undefined) ??
+			lastObservedMode ??
+			(hostKind === "omp" ? lookupOmpRunnerMeta(pi)?.mode : undefined);
+		// Print/single-shot mode exits as soon as prompt() settles, so retries must stay in-turn.
+		if (mode === "print") return false;
+		return true;
+	}
+
+	function resolveAutoCommandContext(ctx?: ExtensionContextLike): ExtensionCommandContextLike | null {
+		observeContextMeta(ctx);
+		if (!isAutoTreeModeAllowed(ctx)) return null;
+		if (armedCmdCtx) return armedCmdCtx;
+		if (autoTreeDisabledForSession) return null;
+		if (hostKind === "omp") {
+			const meta = lookupOmpRunnerMeta(pi);
+			if (!meta?.hasNav) return null;
+			try {
+				const cmdCtx = meta.runner.createCommandContext();
+				return hasCommandCapabilities(cmdCtx as ExtensionContextLike)
+					? (cmdCtx as ExtensionCommandContextLike)
+					: null;
+			} catch {
+				return null;
+			}
+		}
+		const sm = ctx?.sessionManager ?? lastSessionManager;
+		const meta = lookupPiRunnerMeta(sm);
+		if (!meta?.hasBoundNav) return null;
+		try {
+			const cmdCtx = meta.runner.createCommandContext();
+			return hasCommandCapabilities(cmdCtx as ExtensionContextLike)
+				? (cmdCtx as ExtensionCommandContextLike)
+				: null;
+		} catch {
+			return null;
+		}
+	}
+
+	function resolveAutoEngine(ctx?: ExtensionContextLike): "off" | "tree" | "stop_hook" {
 		if (!effectiveEnabled()) return "off";
-		if (armedCmdCtx && process.argv[2] !== "acp") return "tree";
+		if (resolveAutoCommandContext(ctx)) return "tree";
 		return "stop_hook";
 	}
 
@@ -1930,9 +2139,10 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 	}
 
 	function updateStatus(ctx: ExtensionContextLike): void {
+		observeContextMeta(ctx);
 		if (!ctx.hasUI) return;
 		const mode = effectiveMode();
-		const engine = resolveAutoEngine();
+		const engine = resolveAutoEngine(ctx);
 		if (retryChain) {
 			const live = getCurrentModel(ctx);
 			const shortLive = live ? live.id.split("/").pop() ?? live.id : "fallback";
@@ -2434,10 +2644,13 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 			return { ok: false, reason: "already_in_flight" };
 		}
 		withdrawInFlight = true;
+		let failedTarget: BranchEntryLike | undefined;
+		let failedVerdict: JudgeVerdict | undefined;
 		try {
 			await cmdCtx.waitForIdle();
 
 			const target = findLatestAssistantLeaf(cmdCtx);
+			failedTarget = target;
 			if (!target || !target.message) {
 				pendingEntryId = null;
 				pendingVerdict = null;
@@ -2466,6 +2679,7 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 				cacheVerdict(verdict, target.message.timestamp, target.id);
 			}
 
+			failedVerdict = verdict;
 			if (!verdict.withdraw) {
 				pendingEntryId = null;
 				pendingVerdict = null;
@@ -2539,13 +2753,16 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 				retryChain.dispatching = true;
 			}
 
+			const prevEditorText = willRewindUserAndResend && cmdCtx.hasUI ? cmdCtx.ui.getEditorText?.() : undefined;
 			const navResult = await cmdCtx.navigateTree(navTargetId, { summarize: false });
 			if (navResult.cancelled) {
 				if (retryChain) retryChain.dispatching = false;
 				return { ok: false, reason: "cancelled", verdict };
 			}
 			if (willRewindUserAndResend && cmdCtx.hasUI) {
-				cmdCtx.ui.setEditorText("");
+				if (prevEditorText === undefined || !prevEditorText.trim()) {
+					cmdCtx.ui.setEditorText("");
+				}
 			}
 
 			withdrawnEntryIds.add(target.id);
@@ -2705,6 +2922,17 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 			if (retryChain) {
 				retryChain.dispatching = false;
 			}
+			if (failedVerdict?.withdraw && failedTarget?.message && typeof failedTarget.message.timestamp === "number") {
+				withdrawnTimestamps.add(failedTarget.message.timestamp);
+				if (hostKind === "omp") {
+					persistHiddenTimestamp("assistant", failedTarget.message.timestamp, {
+						entryId: failedTarget.id,
+						method: failedVerdict.method,
+						rule: failedVerdict.rule,
+						reason: failedVerdict.reason,
+					});
+				}
+			}
 			const message = error instanceof Error ? error.message : String(error);
 			logger.warn("omp-reroute: navigateTree failed; falling back to context filter", {
 				source,
@@ -2712,6 +2940,7 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 			});
 			if (source === "auto") {
 				armedCmdCtx = null;
+				autoTreeDisabledForSession = true;
 			}
 			updateStatus(cmdCtx);
 			if (cmdCtx.hasUI) {
@@ -2766,9 +2995,10 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 
 	async function handleSettledTreeTrigger(ctx: ExtensionContextLike): Promise<void> {
 		if (!isMainAgentContext(ctx)) return;
+		observeContextMeta(ctx);
 		if (retryChain?.dispatching) return;
 
-		const treeCmdCtx = resolveAutoEngine() === "tree" ? armedCmdCtx : retryChain?.cmdCtx ?? null;
+		const treeCmdCtx = resolveAutoEngine(ctx) === "tree" ? resolveAutoCommandContext(ctx) : retryChain?.cmdCtx ?? null;
 		const target = findLatestAssistantLeaf(ctx);
 		if (!target || !target.message) {
 			if (retryChain && !retryChain.dispatching) {
@@ -2850,7 +3080,9 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 
 	pi.on("session_start", (_event, ctx) => {
 		if (!isMainAgentContext(ctx)) return;
+		observeContextMeta(ctx);
 		activeCwd = ctx.cwd;
+		autoTreeDisabledForSession = false;
 		resetSessionState();
 		rehydrateHiddenEntries(ctx);
 		attachRegistryListeners(ctx);
@@ -2861,11 +3093,13 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 	pi.on("session_shutdown", () => {
 		detachRegistryListeners();
 		armedCmdCtx = null;
+		autoTreeDisabledForSession = false;
 		resetSessionState();
 	});
 
 	pi.on("before_agent_start", (_event, ctx) => {
 		if (!isMainAgentContext(ctx)) return;
+		observeContextMeta(ctx);
 		activeCwd = ctx.cwd;
 		syncLivePluginSettings();
 		updateStatus(ctx);
@@ -2874,6 +3108,7 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 	// Clear any leftover retry chain when the user submits a new manual non-command prompt.
 	pi.on("input", (event, ctx) => {
 		if (!isMainAgentContext(ctx)) return;
+		observeContextMeta(ctx);
 		activeCwd = ctx.cwd;
 		syncLivePluginSettings();
 		const inputText = typeof event.text === "string" ? event.text : "";
@@ -2933,9 +3168,21 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 		const checkMarker = effectiveEnabled() && (mode === "marker" || mode === "hybrid") && Boolean(activeMarker);
 
 		let removed = false;
-		const filtered = messages.filter(raw => {
+		const filtered = messages.filter((raw, idx) => {
 			const msg = asMessageLike(raw);
 			if (!msg) return true;
+			if (
+				hostKind === "pi" &&
+				msg.role === "custom" &&
+				msg.customType === RETRY_CONTINUE_CUSTOM_TYPE
+			) {
+				const isTrailing = idx === messages.length - 1;
+				const prev = idx > 0 ? asMessageLike(messages[idx - 1]) : undefined;
+				if (!isTrailing || prev?.role === "toolResult") {
+					removed = true;
+					return false;
+				}
+			}
 			if (
 				msg.role === "custom" &&
 				msg.customType === STOP_CONTINUATION_CUSTOM_TYPE &&
@@ -2972,7 +3219,9 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 	if (hostKind === "omp") {
 		pi.on("session_switch", (_event, ctx) => {
 			if (!isMainAgentContext(ctx)) return;
+			observeContextMeta(ctx);
 			activeCwd = ctx.cwd;
+			autoTreeDisabledForSession = false;
 			resetSessionState();
 			rehydrateHiddenEntries(ctx);
 			attachRegistryListeners(ctx);
@@ -2982,7 +3231,9 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 
 		pi.on("session_clear", (_event, ctx) => {
 			if (!isMainAgentContext(ctx)) return;
+			observeContextMeta(ctx);
 			activeCwd = ctx.cwd;
+			autoTreeDisabledForSession = false;
 			resetSessionState();
 			updateStatus(ctx);
 		});
@@ -3004,11 +3255,12 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 			cacheVerdict(verdict, msg.timestamp);
 		});
 
-		// Default-on main-session stop hook: works zero-config across ACP hosts (Chat UI / Bot),
-		// fresh TUI, RPC, and print mode. Yields to agent_end + navigateTree when armed in TUI/RPC.
+		// Main-session stop hook fallback: runs in ACP (Chat UI / Bot), print mode, or when tree
+		// navigation is unavailable. Yields to agent_end + navigateTree in TUI/RPC.
 		pi.on("session_stop", async (_event, ctx) => {
 			if (!isMainAgentContext(ctx)) return;
-			const engine = resolveAutoEngine();
+			observeContextMeta(ctx);
+			const engine = resolveAutoEngine(ctx);
 			if (engine !== "stop_hook") return;
 			if (retryChain && !retryChain.viaStopHook) return;
 
@@ -3197,12 +3449,49 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 			await handleSettledTreeTrigger(ctx);
 		});
 	} else {
-		// Pi default-on boundary hook: natively hides refused replies via context_edit(null),
-		// switches to fallback models, continues in-turn, and cleans up temporary continuations.
+		// Pi boundary hook: in tree mode pre-evaluates/caches verdicts and strips stale half-turn
+		// continuations on clean settle; in print/fallback stop_hook mode handles in-turn retries.
 		pi.on("agent_before_settle", async (event, ctx) => {
 			if (!isMainAgentContext(ctx)) return;
-			const engine = resolveAutoEngine();
-			if (engine !== "stop_hook") return;
+			observeContextMeta(ctx);
+			const engine = resolveAutoEngine(ctx);
+			if (engine !== "stop_hook") {
+				if (engine === "tree" && (!retryChain || !retryChain.dispatching)) {
+					const existingDrafts = Array.isArray(event.entries) ? (event.entries as PiBoundaryDraft[]) : [];
+					const branch = readBranchEntries(ctx);
+					const target = findLatestAssistantLeaf(ctx);
+					const targetProviderSafety = target?.message
+						? Boolean(detectProviderSafetyRefusal(target.message))
+						: false;
+					if (
+						!target ||
+						!target.message ||
+						target.message.stopReason === "aborted" ||
+						(!targetProviderSafety &&
+							(target.message.stopReason === "error" || !extractAssistantText(target.message).trim()))
+					) {
+						const cleanupDrafts = collectPiContinuationCleanupDrafts(branch, existingDrafts);
+						if (cleanupDrafts.length > 0) {
+							return { entries: [...existingDrafts, ...cleanupDrafts] };
+						}
+						return;
+					}
+					let verdict = lookupCachedVerdict(target);
+					if (!verdict) {
+						const idx = branch.findIndex(e => e.id === target.id);
+						const priorBranch = idx >= 0 ? branch.slice(0, idx) : branch;
+						verdict = await evaluateAssistantMessage(target.message, ctx, priorBranch);
+						cacheVerdict(verdict, target.message.timestamp, target.id);
+					}
+					if (!verdict.withdraw) {
+						const cleanupDrafts = collectPiContinuationCleanupDrafts(branch, existingDrafts);
+						if (cleanupDrafts.length > 0) {
+							return { entries: [...existingDrafts, ...cleanupDrafts] };
+						}
+					}
+				}
+				return;
+			}
 			if (retryChain && !retryChain.viaStopHook) return;
 
 			if (retryChain?.viaStopHook) {
@@ -3433,6 +3722,7 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 
 				if (!sub || sub === "on") {
 					runtimeEnabledOverride = true;
+					autoTreeDisabledForSession = false;
 					const inAcp = process.argv[2] === "acp";
 					if (!inAcp) {
 						armedCmdCtx = ctx;
@@ -3563,14 +3853,15 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 					const pluginSnap = syncLivePluginSettings();
 					const live = getCurrentModel(ctx);
 					const fallbacks = effectiveFallbackModels();
-					const engine = resolveAutoEngine();
+					const engine = resolveAutoEngine(ctx);
+					const treeOrigin = armedCmdCtx ? "armed" : "default-on";
 					const defaultEngineTag =
 						hostKind === "pi"
 							? "default-on/agent-before-settle | Pi"
 							: `default-on/stop-hook${process.argv[2] === "acp" ? " | ACP" : ""}`;
 					const stateLabel =
 						engine === "tree"
-							? "enabled(tree+retry)"
+							? `enabled(tree+retry | ${treeOrigin})`
 							: engine === "stop_hook"
 								? `enabled(${defaultEngineTag})`
 								: "disabled(off)";
@@ -3723,7 +4014,9 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 			description: "Arm auto-withdraw and withdraw/retry latest matched assistant reply",
 			handler: async ctx => {
 				runtimeEnabledOverride = true;
-				if (!hasCommandCapabilities(ctx)) {
+				autoTreeDisabledForSession = false;
+				const cmdCtx = hasCommandCapabilities(ctx) ? ctx : resolveAutoCommandContext(ctx);
+				if (!cmdCtx) {
 					updateStatus(ctx);
 					if (ctx.hasUI) {
 						ctx.ui.notify(
@@ -3734,10 +4027,10 @@ export default async function ompRerouteExtension(pi: ExtensionAPILike): Promise
 					return;
 				}
 				if (process.argv[2] !== "acp") {
-					armedCmdCtx = ctx;
+					armedCmdCtx = cmdCtx;
 				}
-				updateStatus(ctx);
-				const result = await executeTreeWithdrawal(ctx, "shortcut", { allowRetry: true });
+				updateStatus(cmdCtx);
+				const result = await executeTreeWithdrawal(cmdCtx, "shortcut", { allowRetry: true });
 				if (!result.ok && ctx.hasUI && (result.reason === "no_assistant_leaf" || result.reason === "not_matched")) {
 					ctx.ui.notify(
 						`已开启自动撤回 | 模式: ${effectiveMode()} | 判别模型: ${effectiveJudgeModel()} (thinking=${effectiveJudgeThinking()})`,

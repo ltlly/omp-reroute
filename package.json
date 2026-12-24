@@ -21,7 +21,7 @@
       "autoReroute": {
         "type": "boolean",
         "default": true,
-        "description": "默认开启拒绝检测、上下文屏蔽与自动换模型重发（支持 TUI、ACP/Chat UI 与 Bot）"
+        "description": "默认开启拒绝检测、自动树撤回（不显示拒绝消息）与自动换模型重发（支持 TUI/RPC 树撤回及 ACP/Print 上下文屏蔽）"
       },
       "mode": {
         "type": "enum",

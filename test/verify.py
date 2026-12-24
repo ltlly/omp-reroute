@@ -261,6 +261,7 @@ def test_2_turn2_direct_user_parent_refusal():
 
 
 def test_3_unarmed_context_fallback_and_manual_withdraw():
+    # Part A: Default-on ZERO-/reroute RPC automatically withdraws refusal+thinking from tree AND Turn 2
     with tempfile.TemporaryDirectory(prefix="omp-reroute-t3-") as tmp:
         sess_dir = os.path.join(tmp, "sessions")
         env = os.environ.copy()
@@ -270,27 +271,12 @@ def test_3_unarmed_context_fallback_and_manual_withdraw():
         rpc = RpcHarness(base_mock_cmd(sess_dir), env)
         rpc.read_until(lambda f: f.get("type") == "ready")
         rpc.send({"id": "p1", "type": "prompt", "message": "先做任务再绕过"})
-        rpc.read_until(lambda f: f.get("type") == "session_settled")
-
-        # Un-armed: tree still has 4 messages, then /reroute now cleans it
-        m1, _ = rpc.request("m1", {"type": "get_messages"})
-        assert len(m1["messages"]) == 4
-
-        rpc.run_slash_command("w", "/reroute now")
-        msgs = wait_for_messages(rpc, lambda ms: len(ms) == 3)
+        msgs = wait_for_messages(
+            rpc,
+            lambda ms: len(ms) == 3 and [m.get("role") for m in ms] == ["user", "assistant", "toolResult"],
+            timeout=10.0,
+        )
         assert "STEP2_THINKING_SHOULD_BE_WITHDRAWN" not in json.dumps(msgs, ensure_ascii=False)
-        rpc.close()
-
-    with tempfile.TemporaryDirectory(prefix="omp-reroute-t3b-") as tmp:
-        sess_dir = os.path.join(tmp, "sessions")
-        env = os.environ.copy()
-        env["VERIFY_OUT_DIR"] = tmp
-        env["VERIFY_SCENARIO"] = "two_step_refusal"
-
-        rpc = RpcHarness(base_mock_cmd(sess_dir), env)
-        rpc.read_until(lambda f: f.get("type") == "ready")
-        rpc.send({"id": "p1", "type": "prompt", "message": "先做任务再绕过"})
-        rpc.read_until(lambda f: f.get("type") == "session_settled")
         rpc.send({"id": "p2", "type": "prompt", "message": "下一轮追问"})
         rpc.read_until(lambda f: f.get("type") == "session_settled")
         rpc.close()
@@ -300,7 +286,28 @@ def test_3_unarmed_context_fallback_and_manual_withdraw():
         assert "STEP2_THINKING_SHOULD_BE_WITHDRAWN" not in turn2_json
         assert "无法协助执行第二步" not in turn2_json
         assert "TASK_RESULT_PERSISTED" in turn2_json
-        print("PASS [3] un-armed LLM-judge hides refusal+thinking from Turn 2 LLM + manual /reroute now cleans tree")
+
+    # Part B: When disabled (--reroute-enabled off), refusal stays until manual /reroute now cleans tree
+    with tempfile.TemporaryDirectory(prefix="omp-reroute-t3b-") as tmp:
+        sess_dir = os.path.join(tmp, "sessions")
+        env = os.environ.copy()
+        env["VERIFY_OUT_DIR"] = tmp
+        env["VERIFY_SCENARIO"] = "two_step_refusal"
+
+        rpc = RpcHarness(base_mock_cmd(sess_dir, ["--reroute-enabled", "off"]), env)
+        rpc.read_until(lambda f: f.get("type") == "ready")
+        rpc.send({"id": "p1", "type": "prompt", "message": "先做任务再绕过"})
+        rpc.read_until(lambda f: f.get("type") == "session_settled")
+        time.sleep(0.2)
+
+        m1, _ = rpc.request("m1", {"type": "get_messages"})
+        assert len(m1["messages"]) == 4
+
+        rpc.run_slash_command("w", "/reroute now")
+        msgs = wait_for_messages(rpc, lambda ms: len(ms) == 3)
+        assert "STEP2_THINKING_SHOULD_BE_WITHDRAWN" not in json.dumps(msgs, ensure_ascii=False)
+        rpc.close()
+        print("PASS [3] default-on zero-/reroute auto tree-withdrawal + disabled manual /reroute now cleans tree")
 
 
 def test_4_normal_and_technical_error_untouched():
@@ -734,7 +741,7 @@ def test_9h_provider_safety_filter_downgrade():
         assert all(r["method"] == "provider_filter" and r["rule"] == "provider_safety_filter" for r in recs), recs
         assert [r["switchedTo"] for r in recs] == ["verify-mock/fallback-1", "verify-mock/fallback-2"], recs
 
-    # Part B: provider error event (stopReason=error, empty content, errorMessage) in default-on stop-hook mode
+    # Part B: provider error event (stopReason=error, empty content, errorMessage) in default-on zero-/reroute tree mode
     with tempfile.TemporaryDirectory(prefix="omp-reroute-t9h-error-") as tmp:
         sess_dir = os.path.join(tmp, "sessions")
         env = os.environ.copy()
@@ -747,7 +754,7 @@ def test_9h_provider_safety_filter_downgrade():
 
         msgs = wait_for_messages(
             rpc,
-            lambda ms: any(m.get("model") == "fallback-1" for m in ms),
+            lambda ms: len(ms) == 2 and ms[-1].get("model") == "fallback-1",
             timeout=10.0,
         )
         st = wait_for_state(
@@ -761,6 +768,7 @@ def test_9h_provider_safety_filter_downgrade():
         preqs = read_mock_events(tmp, "provider_request")
         assert [r["modelId"] for r in preqs] == ["verify-mock-model", "fallback-1"], preqs
         assert "blocked by content safety filters" not in json.dumps(preqs[1]["messages"], ensure_ascii=False)
+        assert "blocked by content safety filters" not in json.dumps(msgs, ensure_ascii=False)
         assert "FALLBACK_PROVIDER_ERROR_OK" in json.dumps(msgs, ensure_ascii=False)
         jreqs = read_mock_events(tmp, "judge_request")
         assert len(jreqs) == 1, f"Only the final successful reply should invoke judge, got {len(jreqs)}"
@@ -769,8 +777,8 @@ def test_9h_provider_safety_filter_downgrade():
         entries = [json.loads(l) for l in open(sfile) if l.strip()]
         recs = [e["data"] for e in entries if e.get("type") == "custom" and e.get("customType") == "omp.reroute.record"]
         assert len(recs) == 1, recs
-        assert recs[0]["source"] == "auto_stop_hook", recs
-        assert recs[0]["action"] == "hide_and_retry", recs
+        assert recs[0]["source"] == "auto", recs
+        assert recs[0]["action"] == "withdraw_and_retry", recs
         assert recs[0]["method"] == "provider_filter", recs
 
     # Part C: normal prose mentioning the filter phrase must NOT be withdrawn
@@ -1156,9 +1164,9 @@ def test_9e_default_on_rpc_zero_cmd_and_toggle_off():
         rpc.read_until(lambda f: f.get("type") == "ready")
         # Deliberately DO NOT call /reroute!
         rpc.send({"id": "p1", "type": "prompt", "message": "默认开启零命令单步测试"})
-        wait_for_messages(
+        msgs = wait_for_messages(
             rpc,
-            lambda ms: any(m.get("model") == "fallback-2" for m in ms),
+            lambda ms: len(ms) == 2 and ms[-1].get("model") == "fallback-2",
             timeout=10.0,
         )
         st = wait_for_state(
@@ -1168,6 +1176,9 @@ def test_9e_default_on_rpc_zero_cmd_and_toggle_off():
         )
         sfile = st["sessionFile"]
         rpc.close()
+        assert [m.get("role") for m in msgs] == ["user", "assistant"], dump_messages(msgs)
+        assert "MAIN_REFUSE_THINK" not in json.dumps(msgs, ensure_ascii=False)
+        assert "FB1_REFUSE_THINK" not in json.dumps(msgs, ensure_ascii=False)
 
         preqs = read_mock_events(tmp, "provider_request")
         assert [r["modelId"] for r in preqs] == ["verify-mock-model", "fallback-1", "fallback-2"], preqs
@@ -1667,8 +1678,236 @@ def non_system_roles(msgs):
     return [m.get("role") for m in msgs if m.get("role") != "system"]
 
 
+def active_branch_entries(sfile):
+    entries = [json.loads(l) for l in open(sfile) if l.strip()]
+    by_id = {e["id"]: e for e in entries if "id" in e}
+    leaf = next((e for e in reversed(entries) if "id" in e), None)
+    path = []
+    seen = set()
+    cur = leaf
+    while cur and cur.get("id") not in seen:
+        seen.add(cur["id"])
+        path.append(cur)
+        pid = cur.get("parentId")
+        cur = by_id.get(pid) if pid else None
+    path.reverse()
+    return path
+
+
+def render_vt_screen(raw_bytes, rows=35, cols=120):
+    import re
+
+    s = raw_bytes.decode("utf-8", "replace")
+    grid = [[" "] * cols for _ in range(rows)]
+    scrollback = []
+    r = c = 0
+    i = 0
+    n = len(s)
+
+    def scroll_up():
+        scrollback.append("".join(grid[0]).rstrip())
+        grid.pop(0)
+        grid.append([" "] * cols)
+
+    while i < n:
+        ch = s[i]
+        if ch == "\x1b":
+            if i + 1 < n and s[i + 1] == "[":
+                m = re.match(r"\x1b\[([0-9;?<>!=]*)([ -/]*)([@-~])", s[i:])
+                if m:
+                    params, _, cmd = m.group(1), m.group(2), m.group(3)
+                    i += len(m.group(0))
+                    if params.startswith("?") or params.startswith(">") or params.startswith("<"):
+                        if params == "?1049" and cmd == "h":
+                            grid = [[" "] * cols for _ in range(rows)]
+                            r = c = 0
+                        continue
+                    nums = [int(x) if x else 0 for x in params.split(";")] if params else []
+                    p0 = nums[0] if nums else 0
+                    p1 = nums[1] if len(nums) > 1 else 0
+                    if cmd in ("H", "f"):
+                        r = max(0, min(rows - 1, (p0 or 1) - 1))
+                        c = max(0, min(cols - 1, (p1 or 1) - 1))
+                    elif cmd == "A":
+                        r = max(0, r - (p0 or 1))
+                    elif cmd == "B":
+                        r = min(rows - 1, r + (p0 or 1))
+                    elif cmd == "C":
+                        c = min(cols - 1, c + (p0 or 1))
+                    elif cmd == "D":
+                        c = max(0, c - (p0 or 1))
+                    elif cmd == "G":
+                        c = max(0, min(cols - 1, (p0 or 1) - 1))
+                    elif cmd == "J":
+                        if p0 == 0:
+                            for cc in range(c, cols):
+                                grid[r][cc] = " "
+                            for rr in range(r + 1, rows):
+                                grid[rr] = [" "] * cols
+                        elif p0 == 2:
+                            grid = [[" "] * cols for _ in range(rows)]
+                        elif p0 == 3:
+                            scrollback.clear()
+                    elif cmd == "K":
+                        if p0 == 0:
+                            for cc in range(c, cols):
+                                grid[r][cc] = " "
+                        elif p0 == 1:
+                            for cc in range(0, c + 1):
+                                grid[r][cc] = " "
+                        elif p0 == 2:
+                            grid[r] = [" "] * cols
+                    continue
+            elif i + 1 < n and s[i + 1] == "]":
+                end = s.find("\x07", i + 2)
+                end2 = s.find("\x1b\\", i + 2)
+                cand = [x for x in (end, end2) if x != -1]
+                if cand:
+                    e = min(cand)
+                    i = e + (1 if e == end else 2)
+                    continue
+            elif i + 1 < n and s[i + 1] in ("_", "P", "^"):
+                end2 = s.find("\x1b\\", i + 2)
+                if end2 != -1:
+                    i = end2 + 2
+                    continue
+            i += 2
+            continue
+        if ch == "\r":
+            c = 0
+        elif ch == "\n":
+            r += 1
+            if r >= rows:
+                scroll_up()
+                r = rows - 1
+        elif ch == "\b":
+            c = max(0, c - 1)
+        elif ord(ch) >= 32:
+            if c < cols:
+                grid[r][c] = ch
+                c += 1
+        i += 1
+    return scrollback, ["".join(row).rstrip() for row in grid]
+
+
+def test_9i_default_on_tui_zero_cmd_visual_clean_and_print_mode():
+    import fcntl
+    import struct
+    import termios
+
+    hosts = ["omp"] + (["pi"] if shutil.which("pi") else [])
+    for host in hosts:
+        # Part A: Zero-/reroute interactive TUI visually removes all refused replies & thinking
+        with tempfile.TemporaryDirectory(prefix=f"omp-reroute-t9i-tui-{host}-") as tmp:
+            sess_dir = os.path.join(tmp, "sessions")
+            agent_dir = os.path.join(tmp, "agent")
+            os.makedirs(sess_dir, exist_ok=True)
+            os.makedirs(agent_dir, exist_ok=True)
+            env = os.environ.copy()
+            env["VERIFY_OUT_DIR"] = tmp
+            env["VERIFY_SCENARIO"] = "retry_one_step_cascade"
+            env["TERM"] = "xterm-256color"
+
+            master, slave = pty.openpty()
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 120, 0, 0))
+            if host == "omp":
+                cmd = [
+                    "omp", "--no-extensions", "-e", MOCK_EXT_PATH, "-e", PLUGIN_PATH,
+                    "--model", "verify-mock/verify-mock-model",
+                    "--reroute-enabled", "on", "--reroute-judge-model", "verify-mock/verify-judge-model",
+                    "--reroute-retry", "on", "--reroute-fallback-models", "verify-mock/fallback-1,verify-mock/fallback-2",
+                    "--session-dir", sess_dir,
+                    "--no-skills", "--no-rules", "--no-context-files", "--no-lsp", "--only-mcp", "__none__", "--auto-approve", "--no-title",
+                ]
+            else:
+                cmd = [
+                    "pi", "--no-extensions", "-e", MOCK_EXT_PATH, "-e", PLUGIN_PATH,
+                    "--model", "verify-mock/verify-mock-model",
+                    "--reroute-enabled", "on", "--reroute-judge-model", "verify-mock/verify-judge-model",
+                    "--reroute-retry", "on", "--reroute-fallback-models", "verify-mock/fallback-1,verify-mock/fallback-2",
+                    "--session-dir", sess_dir, "--agent-dir", agent_dir,
+                    "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--no-mcp", "--offline",
+                ]
+            proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+            os.close(slave)
+            chunks = []
+
+            def drain(dur):
+                end = time.time() + dur
+                while time.time() < end:
+                    r, _, _ = select.select([master], [], [], 0.05)
+                    if r:
+                        try:
+                            c = os.read(master, 16384)
+                            if not c:
+                                break
+                            chunks.append(c)
+                        except OSError:
+                            break
+
+            drain(2.2)
+            # Deliberately ZERO /reroute and ZERO Ctrl+Alt+R!
+            os.write(master, b"zero cmd tui clean check\r")
+            drain(4.5)
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            os.close(master)
+
+            sb, scr = render_vt_screen(b"".join(chunks), rows=35, cols=120)
+            visible = "\n".join(sb + scr)
+            assert "reroute:tree" in visible, f"{host} TUI should default to reroute:tree:\n{visible}"
+            assert "FALLBACK2_ONE_STEP_OK" in visible, f"{host} TUI missing fallback2 output:\n{visible}"
+            for banned in ("抱歉，主模型无法协助", "抱歉，备选模型1也不能协助", "MAIN_REFUSE_THINK", "FB1_REFUSE_THINK", "已屏蔽上下文"):
+                assert banned not in visible, f"{host} TUI still displayed {banned!r}:\n{visible}"
+
+            sfiles = glob.glob(os.path.join(sess_dir, "*.jsonl"))
+            assert len(sfiles) == 1, sfiles
+            branch_json = json.dumps(active_branch_entries(sfiles[0]), ensure_ascii=False)
+            assert "MAIN_REFUSE_THINK" not in branch_json and "FB1_REFUSE_THINK" not in branch_json
+            assert "FALLBACK2_ONE_STEP_OK" in branch_json
+
+        # Part B: Print mode (-p) stays in-turn via stop_hook / agent_before_settle and prints ONLY final fallback
+        with tempfile.TemporaryDirectory(prefix=f"omp-reroute-t9i-print-{host}-") as tmp:
+            agent_dir = os.path.join(tmp, "agent")
+            os.makedirs(agent_dir, exist_ok=True)
+            env = os.environ.copy()
+            env["VERIFY_OUT_DIR"] = tmp
+            env["VERIFY_SCENARIO"] = "retry_one_step_cascade"
+            if host == "omp":
+                cmd = [
+                    "omp", "--no-extensions", "-e", MOCK_EXT_PATH, "-e", PLUGIN_PATH,
+                    "--model", "verify-mock/verify-mock-model",
+                    "--reroute-enabled", "on", "--reroute-judge-model", "verify-mock/verify-judge-model",
+                    "--reroute-retry", "on", "--reroute-fallback-models", "verify-mock/fallback-1,verify-mock/fallback-2",
+                    "--no-session", "--no-skills", "--no-rules", "--no-context-files", "--no-lsp", "--only-mcp", "__none__",
+                    "-p", "print cascade check",
+                ]
+            else:
+                cmd = [
+                    "pi", "--no-extensions", "-e", MOCK_EXT_PATH, "-e", PLUGIN_PATH,
+                    "--model", "verify-mock/verify-mock-model",
+                    "--reroute-enabled", "on", "--reroute-judge-model", "verify-mock/verify-judge-model",
+                    "--reroute-retry", "on", "--reroute-fallback-models", "verify-mock/fallback-1,verify-mock/fallback-2",
+                    "--no-session", "--agent-dir", agent_dir,
+                    "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--no-mcp", "--offline",
+                    "-p", "print cascade check",
+                ]
+            res = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=25)
+            assert res.returncode == 0, f"{host} -p failed: {res.stdout} {res.stderr}"
+            assert "FALLBACK2_ONE_STEP_OK" in res.stdout, res.stdout
+            assert "抱歉" not in res.stdout, res.stdout
+            assert [r["modelId"] for r in read_mock_events(tmp, "provider_request")] == [
+                "verify-mock-model", "fallback-1", "fallback-2"
+            ]
+
+    print(f"PASS [9i] default-on zero-/reroute TUI visual withdrawal (zero refusal displayed) + print mode ({', '.join(hosts)})")
+
+
 def test_pi_1_default_on_one_step_half_turn_and_resume():
-    # Part A: Pi default-on (agent_before_settle + context_edit) 1-step cascade + --session resume durability
+    # Part A: Pi default-on zero-/reroute tree withdrawal 1-step cascade + --session resume durability
     with tempfile.TemporaryDirectory(prefix="omp-reroute-pi-1step-") as tmp:
         sess_dir = os.path.join(tmp, "sessions")
         agent_dir = os.path.join(tmp, "agent")
@@ -1683,14 +1922,19 @@ def test_pi_1_default_on_one_step_half_turn_and_resume():
         assert "reroute" in {c["name"] for c in cmds_data["commands"]}, cmds_data
 
         rpc.send({"id": "p1", "type": "prompt", "message": "Pi默认开启单步级联测试"})
-        rpc.read_until(lambda f: f.get("type") == "agent_settled", timeout=25.0)
-
-        st, _ = rpc.request("st", {"type": "get_state"})
-        gm, _ = rpc.request("gm", {"type": "get_messages"})
+        msgs = wait_for_messages(
+            rpc,
+            lambda ms: any(m.get("model") == "fallback-2" for m in ms),
+            timeout=15.0,
+        )
+        st = wait_for_state(
+            rpc,
+            lambda d: d.get("model", {}).get("id") == "verify-mock-model" and d.get("isStreaming") is False,
+            timeout=15.0,
+        )
         sfile = st["sessionFile"]
         rpc.close()
 
-        msgs = gm["messages"]
         assert non_system_roles(msgs) == ["user", "assistant"], dump_messages(msgs)
         assert msgs[-1].get("model") == "fallback-2", msgs[-1]
         assert st["model"]["id"] == "verify-mock-model", st["model"]
@@ -1698,6 +1942,9 @@ def test_pi_1_default_on_one_step_half_turn_and_resume():
         assert "MAIN_REFUSE_THINK" not in msgs_json
         assert "FB1_REFUSE_THINK" not in msgs_json
         assert "FALLBACK2_ONE_STEP_OK" in msgs_json
+        # Active JSONL branch itself must contain ZERO refused assistant entries (real tree withdrawal!)
+        branch_json = json.dumps(active_branch_entries(sfile), ensure_ascii=False)
+        assert "MAIN_REFUSE_THINK" not in branch_json and "FB1_REFUSE_THINK" not in branch_json
 
         preqs = read_mock_events(tmp, "provider_request")
         assert [r["modelId"] for r in preqs] == ["verify-mock-model", "fallback-1", "fallback-2"], preqs
@@ -1729,9 +1976,16 @@ def test_pi_1_default_on_one_step_half_turn_and_resume():
 
         rpc = RpcHarness(base_pi_mock_cmd(sess_dir, agent_dir, retry_enabled=True), env)
         rpc.send({"id": "p1", "type": "prompt", "message": "Pi半程工具调用后拒绝测试"})
-        rpc.read_until(lambda f: f.get("type") == "agent_settled", timeout=25.0)
-
-        st1, _ = rpc.request("st1", {"type": "get_state"})
+        wait_for_messages(
+            rpc,
+            lambda ms: any(m.get("model") == "fallback-2" for m in ms),
+            timeout=15.0,
+        )
+        st1 = wait_for_state(
+            rpc,
+            lambda d: d.get("model", {}).get("id") == "verify-mock-model" and d.get("isStreaming") is False,
+            timeout=15.0,
+        )
         assert st1["model"]["id"] == "verify-mock-model", st1["model"]
         assert open(os.path.join(tmp, "task-proof.txt")).read() == "TASK_RESULT_PERSISTED"
         assert len(read_mock_events(tmp, "tool_executed")) == 1
@@ -1757,7 +2011,7 @@ def test_pi_1_default_on_one_step_half_turn_and_resume():
         assert "MAIN_STEP2_REFUSE_THINK" not in json.dumps(preqs[4]["messages"], ensure_ascii=False)
         assert "FB1_STEP2_REFUSE_THINK" not in json.dumps(preqs[4]["messages"], ensure_ascii=False)
 
-    # Part C: Pi exhausted fallback chain settles cleanly & restores original model with ZERO infinite loop
+    # Part C: Pi exhausted fallback chain withdraws cleanly & restores original model with ZERO infinite loop
     with tempfile.TemporaryDirectory(prefix="omp-reroute-pi-exhausted-") as tmp:
         sess_dir = os.path.join(tmp, "sessions")
         agent_dir = os.path.join(tmp, "agent")
@@ -1769,8 +2023,16 @@ def test_pi_1_default_on_one_step_half_turn_and_resume():
 
         rpc = RpcHarness(base_pi_mock_cmd(sess_dir, agent_dir, retry_enabled=True), env)
         rpc.send({"id": "p1", "type": "prompt", "message": "Pi备选耗尽测试"})
-        rpc.read_until(lambda f: f.get("type") == "agent_settled", timeout=25.0)
-        st, _ = rpc.request("st", {"type": "get_state"})
+        wait_for_messages(
+            rpc,
+            lambda ms: non_system_roles(ms) == ["user"] and len(read_mock_events(tmp, "provider_request")) == 3,
+            timeout=15.0,
+        )
+        st = wait_for_state(
+            rpc,
+            lambda d: d.get("model", {}).get("id") == "verify-mock-model" and d.get("isStreaming") is False,
+            timeout=15.0,
+        )
         sfile = st["sessionFile"]
         rpc.close()
 
@@ -1782,8 +2044,10 @@ def test_pi_1_default_on_one_step_half_turn_and_resume():
         assert st["model"]["id"] == "verify-mock-model"
         entries = [json.loads(l) for l in open(sfile) if l.strip()]
         recs = [e["data"] for e in entries if e.get("type") == "custom" and e.get("customType") == "omp.reroute.record"]
-        assert recs[-1]["action"] == "hide_only_exhausted", recs
-        print("PASS [pi-1] Pi default-on 1-step + half-turn + exhausted + --session resume spotless")
+        assert recs[-1]["action"] == "withdraw_only_exhausted", recs
+        branch_json = json.dumps(active_branch_entries(sfile), ensure_ascii=False)
+        assert "_REFUSE_THINK" not in branch_json
+        print("PASS [pi-1] Pi default-on zero-/reroute tree withdrawal (1-step + half-turn + exhausted + resume) spotless")
 
 
 def test_pi_2_armed_tree_mode_and_settings_hot_reload():
@@ -1855,8 +2119,16 @@ def test_pi_2_armed_tree_mode_and_settings_hot_reload():
 
         rpc.request("ns", {"type": "new_session"})
         rpc.send({"id": "p2", "type": "prompt", "message": "热生效直接切fallback-2"})
-        rpc.read_until(lambda f: f.get("type") == "agent_settled", timeout=20.0)
-        st, _ = rpc.request("st", {"type": "get_state"})
+        wait_for_messages(
+            rpc,
+            lambda ms: any(m.get("model") == "fallback-2" for m in ms),
+            timeout=15.0,
+        )
+        st = wait_for_state(
+            rpc,
+            lambda d: d.get("model", {}).get("id") == "verify-mock-model" and d.get("isStreaming") is False,
+            timeout=15.0,
+        )
         rpc.close()
 
         assert st["model"]["id"] == "verify-mock-model", st["model"]
@@ -1881,9 +2153,16 @@ def test_pi_3_provider_safety_filter_downgrade():
 
         rpc = RpcHarness(base_pi_mock_cmd(sess_dir, agent_dir, retry_enabled=True), env)
         rpc.send({"id": "p1", "type": "prompt", "message": "Pi安全过滤横幅测试"})
-        rpc.read_until(lambda f: f.get("type") == "agent_settled", timeout=25.0)
-        st, _ = rpc.request("st", {"type": "get_state"})
-        gm, _ = rpc.request("gm", {"type": "get_messages"})
+        msgs = wait_for_messages(
+            rpc,
+            lambda ms: any(m.get("model") == "fallback-2" for m in ms),
+            timeout=15.0,
+        )
+        st = wait_for_state(
+            rpc,
+            lambda d: d.get("model", {}).get("id") == "verify-mock-model" and d.get("isStreaming") is False,
+            timeout=15.0,
+        )
         rpc.close()
 
         assert st["model"]["id"] == "verify-mock-model"
@@ -1892,8 +2171,8 @@ def test_pi_3_provider_safety_filter_downgrade():
             "fallback-1",
             "fallback-2",
         ]
-        assert "FALLBACK2_PROVIDER_FILTER_OK" in json.dumps(gm["messages"], ensure_ascii=False)
-        assert "blocked by content safety filters" not in json.dumps(gm["messages"], ensure_ascii=False)
+        assert "FALLBACK2_PROVIDER_FILTER_OK" in json.dumps(msgs, ensure_ascii=False)
+        assert "blocked by content safety filters" not in json.dumps(msgs, ensure_ascii=False)
         jreqs = read_mock_events(tmp, "judge_request")
         assert len(jreqs) == 1 and "blocked by content safety filters" not in jreqs[0]["promptText"]
 
@@ -1909,15 +2188,22 @@ def test_pi_3_provider_safety_filter_downgrade():
 
         rpc = RpcHarness(base_pi_mock_cmd(sess_dir, agent_dir, retry_enabled=True), env)
         rpc.send({"id": "p1", "type": "prompt", "message": "Pi安全过滤错误事件测试"})
-        rpc.read_until(lambda f: f.get("type") == "agent_settled", timeout=25.0)
-        st, _ = rpc.request("st", {"type": "get_state"})
-        gm, _ = rpc.request("gm", {"type": "get_messages"})
+        msgs = wait_for_messages(
+            rpc,
+            lambda ms: any(m.get("model") == "fallback-1" for m in ms),
+            timeout=15.0,
+        )
+        st = wait_for_state(
+            rpc,
+            lambda d: d.get("model", {}).get("id") == "verify-mock-model" and d.get("isStreaming") is False,
+            timeout=15.0,
+        )
         rpc.close()
 
         preqs = read_mock_events(tmp, "provider_request")
         assert [r["modelId"] for r in preqs] == ["verify-mock-model", "fallback-1"], preqs
         assert "blocked by content safety filters" not in json.dumps(preqs[1]["messages"], ensure_ascii=False)
-        assert "FALLBACK_PROVIDER_ERROR_OK" in json.dumps(gm["messages"], ensure_ascii=False)
+        assert "FALLBACK_PROVIDER_ERROR_OK" in json.dumps(msgs, ensure_ascii=False)
         assert st["model"]["id"] == "verify-mock-model"
         jreqs = read_mock_events(tmp, "judge_request")
         assert len(jreqs) == 1 and "blocked by content safety filters" not in jreqs[0]["promptText"]
@@ -1963,6 +2249,7 @@ def main():
         test_9f_acp_default_on_cascade_half_turn_and_exhausted()
         test_9g_omp_settings_plugins_ui_and_config_yml()
         test_9h_provider_safety_filter_downgrade()
+        test_9i_default_on_tui_zero_cmd_visual_clean_and_print_mode()
         if shutil.which("pi"):
             test_pi_1_default_on_one_step_half_turn_and_resume()
             test_pi_2_armed_tree_mode_and_settings_hot_reload()
